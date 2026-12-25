@@ -13,8 +13,8 @@ class IMGNR_ABBASwitch:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "any_A": (ANY_TYPE,{"tooltip": "ANY input (same as B)"}),
-                "any_B": (ANY_TYPE,{"tooltip": "ANY input (same as A)"}),
+                "any_A": (ANY_TYPE,{"tooltip": "ANY input (same type as B; a whole number and a decimal number can be combined)"}),
+                "any_B": (ANY_TYPE,{"tooltip": "ANY input (same type as A; a whole number and a decimal number can be combined)"}),
                 "swap_AB_BA": ("BOOLEAN", {"default": False, "tooltip": "Swap AB - BA"})
             }
         }
@@ -26,7 +26,9 @@ class IMGNR_ABBASwitch:
 
     def switch(self, any_A, any_B, swap_AB_BA):
         # Enforce type matching on the Python side
-        if type(any_A) != type(any_B):
+        # 'type' and not 'isinstance', because True and False also count as int there
+        both_numbers = type(any_A) in (int, float) and type(any_B) in (int, float)
+        if type(any_A) != type(any_B) and not both_numbers:
             raise TypeError(
                 f"ABBA Switch: Input types do not match. "
                 f"Input A is '{type(any_A).__name__}', Input B is '{type(any_B).__name__}'."

@@ -18,18 +18,235 @@
 // FIXED: full_filename output missed overwrite counter
 // FIXED: Slider Value resets on tab changes / reloads
 // FIXED: Workflow metadata missing when clicking Manual Save Button
+// NEW: History strip, and the filename is shown before saving
 // NEW: Bypass/Mute visual handling (Opacity toggle and invisible Glass Pane to block clicks)
 
 
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
+import { getAllNodes, getExecutionIds, getRootGraph, getWorkflowId, isFromOtherWorkflow } from "./IMGNR_utils.js";
+import { getSaveValues, isLinked } from "./IMGNR_linked_values.js";
+import { addToHistory, createHistoryStrip, getAvailable, loadImage, loadThumbnail, releaseImages, toDataUri } from "./IMGNR_history.js";
+import { createFilenameDisplay, onFilesSaved, startFilenameChecks } from "./IMGNR_next_filename.js";
+
+const PREVIEW_NODES = ["PreviewImageBase64Node", "PreviewImageAdHocSaveNode", "PreviewImageCompareNode"];
 
 // --- GLOBAL SESSION CACHE ---
 // Survives tab switching, dies on browser refresh.
+// 'workflow ID|node ID' -> { current, ref, history, added, lastToken }
+// 'added' has the images that came in while another workflow was open. Only the node knows if its history is on.
+// ComfyUI makes a new workflow ID for a copy of a workflow, so a copy never shows the images of the original.
 const sessionImageCache = new Map();
+
+function getCacheKey(node) {
+    // Node IDs inside a subgraph can also exist outside of it
+    const isInSubgraph = node.graph && node.graph !== getRootGraph();
+    return `${getWorkflowId()}|${isInSubgraph ? `${node.graph.id}:` : ""}${node.id}`;
+}
+
+function storeImages(node) {
+    if (!node.persistedImageData && !node.persistedRefData) return;
+    const history = node.imgnrHistory ?? [];
+    releaseImages(history, [node.persistedImageData, node.persistedRefData]);
+    sessionImageCache.set(getCacheKey(node), {
+        current: node.persistedImageData, ref: node.persistedRefData, history, lastToken: node.imgnrLastToken
+    });
+}
+
+function restoreImages(node) {
+    const key = getCacheKey(node);
+    // Results that came in while another workflow was open are stored under the ID that the server uses
+    for (const id of getExecutionIds(node)) {
+        const serverKey = `${getWorkflowId()}|${id}`;
+        if (serverKey !== key && sessionImageCache.has(serverKey)) {
+            sessionImageCache.set(key, sessionImageCache.get(serverKey));
+            sessionImageCache.delete(serverKey);
+        }
+    }
+    const cached = sessionImageCache.get(key);
+    if (!cached) return;
+    if (cached.current) node.persistedImageData = cached.current;
+    if (cached.added?.length && !node.properties.imgnr_history_off) cached.history = addToHistory(cached.history, cached.added);
+    cached.added = [];
+    node.imgnrHistory = cached.history;
+    node.imgnrLastToken = cached.lastToken;
+    // Only load session reference if we aren't already pinned/locked, or if it is the same image (the list then knows which one it is)
+    if (cached.ref && (!node.isPinned || cached.ref.uri === node.persistedRefData?.uri)) node.persistedRefData = cached.ref;
+}
+
+// --- RECEIVING RESULTS ---
+
+function toImage(info) {
+    return {
+        token: info.token,
+        uri: null,
+        width: info.width || 0,
+        height: info.height || 0,
+        batchSize: info.batch_size || 1,
+        batchIndex: info.batch_index || 1,
+        nodeId: info.node_id,
+        params: info.params || {},
+        savedFilename: info.saved_filename || null,
+        saveStatus: info.save_status || null,
+        saveError: info.save_error || ""
+    };
+}
+
+/** Gets the images of a run from the server memory. The first one is shown. Returns null if that one is no longer there. */
+async function fetchRun(infos) {
+    const images = infos.map(toImage);
+    if (!(await loadImage(images[0]))) return null;
+    if (infos[0].needs_prompt) {
+        const response = await api.fetchApi(`/imgnr/preview_prompt/${infos[0].token}`);
+        if (response.ok) {
+            const meta = { prompt: await response.json() }; // The same for all images of a run
+            for (const image of images) image.meta = meta;
+        }
+    }
+    if (infos[0].has_history) await Promise.all(images.map(loadThumbnail));
+    return images;
+}
+
+const receiving = new Map(); // Cache key -> promise, to handle results in the order they came in
+
+function receiveResult(key, infos) {
+    const previous = receiving.get(key) ?? Promise.resolve();
+    const task = previous
+        .then(() => handleResult(key, infos))
+        .catch(e => console.error("[IMGNR Preview] Could not show the result", e))
+        .finally(() => { if (receiving.get(key) === task) receiving.delete(key); });
+    receiving.set(key, task);
+}
+
+async function handleResult(key, infos) {
+    const [info] = infos;
+    const findNode = () => getAllNodes().find(n => PREVIEW_NODES.includes(n.type) && getCacheKey(n) === key);
+    // ComfyUI sends the same result again if nothing has changed. The user can be looking at an older image then.
+    const openNode = findNode();
+    const cached = sessionImageCache.get(key);
+    const lastToken = openNode?.persistedImageData ? openNode.imgnrLastToken : cached?.lastToken;
+    if (lastToken === info.token) return;
+
+    const images = await fetchRun(infos);
+    if (!images) return; // Keep the current picture
+    if (info.saved_filename) onFilesSaved();
+
+    // Look for the node again: the user may have switched to another workflow or pressed Ctrl+Z meanwhile
+    const node = findNode();
+    if (node?.imgnrShowRun) {
+        node.imgnrShowRun(images, info);
+    } else {
+        const old = sessionImageCache.get(key);
+        const ref = info.has_reference ? old?.current ?? old?.ref : null;
+        const history = old?.history ?? [];
+        const added = info.has_history ? addToHistory(old?.added, images) : [];
+        releaseImages([...history, ...added], [images[0], ref]);
+        sessionImageCache.set(key, { current: images[0], ref, history, added, lastToken: info.token });
+    }
+}
+
+// Results for a workflow that is not open now. They show up after switching back.
+api.addEventListener("executed", ({ detail }) => {
+    const info = detail?.output?.imgnr_b64_previews?.[0];
+    if (info?.token && isFromOtherWorkflow(info.workflow_id)) {
+        receiveResult(`${info.workflow_id}|${info.node_id}`, detail.output.imgnr_b64_previews);
+    }
+});
+
+// --- COUNTER ---
+
+/** Never lowers the counter: more runs can be queued already, and those have the next numbers. */
+function raiseCounter(node, value) {
+    const widget = node.widgets?.find(w => w.name === "counter");
+    if (widget && !isLinked(node, "counter") && value > widget.value) widget.value = value;
+}
+
+/** ComfyUI calls 'afterQueued' for every queued run, so each run gets its own number. */
+function countQueuedRuns(node) {
+    const getValue = (name) => node.widgets.find(w => w.name === name)?.value;
+    const counterWidget = node.widgets.find(w => w.name === "counter");
+    if (!counterWidget) return;
+    const afterQueued = counterWidget.afterQueued;
+    counterWidget.afterQueued = function () {
+        afterQueued?.apply(this, arguments);
+        const isInactive = node.mode === 2 || node.mode === 4; // Muted or bypassed
+        if (!isInactive && getValue("autosave") && getValue("add_counter")) raiseCounter(node, counterWidget.value + 1);
+    };
+}
+
+// --- LIST OF CHANGES (Compare) ---
+
+function shortenText(text) {
+    return text.length > 40 ? text.slice(0, 15) + "..." + text.slice(-15) : text;
+}
+
+/** Leaves out the part at the start and the end that is the same. */
+function getChangedPart(newText, oldText) {
+    let start = 0;
+    while (start < newText.length && start < oldText.length && newText[start] === oldText[start]) start++;
+    let newEnd = newText.length;
+    let oldEnd = oldText.length;
+    while (newEnd > start && oldEnd > start && newText[newEnd - 1] === oldText[oldEnd - 1]) { newEnd--; oldEnd--; }
+    return { oldValue: shortenText(oldText.slice(start, oldEnd)), newValue: shortenText(newText.slice(start, newEnd)) };
+}
+
+/** Compares all settings of two runs. Returns a list of { label, oldValue, newValue }, as plain text. */
+export function getChanges(current, reference) {
+    const changes = [];
+    for (const [nodeId, node] of Object.entries(current?.prompt ?? {})) {
+        const oldInputs = reference?.prompt?.[nodeId]?.inputs;
+        if (!oldInputs) continue;
+        for (const [name, newValue] of Object.entries(node.inputs ?? {})) {
+            const oldValue = oldInputs[name];
+            const isSetting = (value) => value !== undefined && value !== null && typeof value !== "object"; // No links
+            if (!isSetting(newValue) || !isSetting(oldValue) || newValue == oldValue) continue;
+
+            const label = `${node._meta?.title || node.class_type || nodeId} - ${name}`;
+            if (typeof newValue === "string" && typeof oldValue === "string" && newValue.length > 20) {
+                changes.push({ label, ...getChangedPart(newValue, oldValue) });
+            } else {
+                changes.push({ label, oldValue: String(oldValue), newValue: String(newValue) });
+            }
+        }
+    }
+    return changes;
+}
+
+/** Only uses textContent: prompts can contain text that looks like HTML, such as <lora:name:1>. */
+function showChanges(box, changes) {
+    const add = (parent, tag, text, style = {}) => {
+        const element = document.createElement(tag);
+        element.textContent = text;
+        Object.assign(element.style, style);
+        parent.appendChild(element);
+    };
+    box.replaceChildren();
+    for (const { label, oldValue, newValue } of changes) {
+        const line = document.createElement("div");
+        add(line, "b", label, { color: "var(--component-node-border)" });
+        add(line, "span", ": ");
+        if (oldValue) add(line, "span", oldValue, { color: "#b24747", textDecoration: "line-through" });
+        else add(line, "span", "(added)");
+        add(line, "span", " \u2192 ");
+        if (newValue) add(line, "span", newValue, { color: "#47b247" });
+        else add(line, "span", "(deleted)");
+        box.appendChild(line);
+    }
+}
+
+function showMessage(box, text) {
+    const span = document.createElement("span");
+    span.textContent = text;
+    span.style.opacity = "0.5";
+    box.replaceChildren(span);
+}
 
 app.registerExtension({
     name: "Comfy.PreviewImageBase64Node.JS",
+
+    setup() {
+        startFilenameChecks();
+    },
 
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
         
@@ -56,13 +273,16 @@ app.registerExtension({
                 // Update Dimensions Label
                 if (node.dimsLabel) {
                      if (hasCurrent && currentData.width) {
-                         node.dimsLabel.textContent = `${currentData.width}x${currentData.height}`;
+                         const batch = currentData.batchSize > 1 ? ` (${currentData.batchIndex ?? 1} of ${currentData.batchSize})` : "";
+                         node.dimsLabel.textContent = `${currentData.width}x${currentData.height}${batch}`;
                      } else if (hasRef && refData.width) {
                          node.dimsLabel.textContent = `${refData.width}x${refData.height}`;
                      } else {
                          node.dimsLabel.textContent = "";
                      }
                 }
+
+                node.imgnrHistoryStrip?.update();
 
                 // Force visual updates of UI elements regardless of state
                 if (hasCompareControls) {
@@ -149,7 +369,7 @@ app.registerExtension({
                         node.blinkBtn.style.border = "1px solid var(--input-text)";
                         node.pinRightBtn.style.border = "1px solid var(--input-text)";
                         node.blinkBtn.style.color = "var(--input-text)";
-                        node.diffBox.innerHTML = "<span style='opacity:0.5'>Nothing to compare...</span>";
+                        showMessage(node.diffBox, "Nothing to compare...");
                     } else {
                         node.compOverlay.style.display = "none";
                         node.pinLeftBtn.style.border = "1px solid var(--component-node-border)";
@@ -159,10 +379,11 @@ app.registerExtension({
  
                         if (node.diffBox) {
                             if (hasCurrent) {
-                                const diff = computeDiff(currentData.meta, refData.meta);
-                                node.diffBox.innerHTML = diff ? diff : "<span style='opacity:0.5'>No Input Changes</span>";
+                                const changes = getChanges(currentData.meta, refData.meta);
+                                if (changes.length) showChanges(node.diffBox, changes);
+                                else showMessage(node.diffBox, "No Input Changes");
                             } else {
-                                node.diffBox.innerHTML = "<span style='opacity:0.5'>Waiting for new generation...</span>";
+                                showMessage(node.diffBox, "Waiting for new generation...");
                             }
                         }
                     }
@@ -170,62 +391,6 @@ app.registerExtension({
                 
                 node.onResize?.(node.size);
                 node.setDirtyCanvas(true, true);
-            }
-
-            // --- HELPER: Smart String Diff (Clean) ---
-            function getSmartStringDiff(str1, str2) {
-                if (str1 === str2) return null;
-                let start = 0;
-                while (start < str1.length && start < str2.length && str1[start] === str2[start]) start++;
-                let end1 = str1.length - 1;
-                let end2 = str2.length - 1;
-                while (end1 >= start && end2 >= start && str1[end1] === str2[end2]) { end1--; end2--; }
-                
-                const diff1 = str1.slice(start, end1 + 1); // Current (Green)
-                const diff2 = str2.slice(start, end2 + 1); // Previous (Red)
-                const formatDiff = (d) => d.length > 40 ? d.slice(0, 15) + "..." + d.slice(-15) : d;
-
-                const partOld = diff2 ? `<span style='color:#b24747; text-decoration:line-through'>${formatDiff(diff2)}</span>` : "";
-                const partNew = diff1 ? `<span style='color:#47b247'>${formatDiff(diff1)}</span>` : "";
-                
-                if(partOld && partNew) return `${partOld} &rarr; ${partNew}`;
-                if(partOld) return `${partOld} &rarr; (deleted)`;
-                if(partNew) return `(added) &rarr; ${partNew}`;
-                return null;
-            }
-
-            // --- HELPER: Compute Metadata Diff ---
-            function computeDiff(curr, ref) {
-                if (!curr || !ref || !curr.prompt || !ref.prompt) return "";
-                let changes = [];
-                const extractPrimitives = (p) => {
-                    let primitives = {};
-                    for (let key in p) {
-                        const inputs = p[key].inputs;
-                        if (!inputs) continue;
-                        for (let k in inputs) {
-                            const val = inputs[k];
-                            if (val !== null && typeof val !== 'object' && !Array.isArray(val)) primitives[k] = val;
-                        }
-                    }
-                    return primitives;
-                };
-
-                const p1 = extractPrimitives(curr.prompt);
-                const p2 = extractPrimitives(ref.prompt);
-
-                for (let k in p1) {
-                    if (p2[k] !== undefined && p1[k] != p2[k]) { 
-                        let val1 = p1[k]; let val2 = p2[k];
-                        if (typeof val1 === 'string' && typeof val2 === 'string' && val1.length > 20) {
-                            const smartDiff = getSmartStringDiff(val1, val2);
-                            if (smartDiff) changes.push(`<b style='color:var(--component-node-border)'>${k}</b>: ${smartDiff}`);
-                        } else {
-                            changes.push(`<b style='color:var(--component-node-border)'>${k}</b>: <span style='color:#b24747'>${val2}</span> &rarr; <span style='color:#47b247'>${val1}</span>`);
-                        }
-                    }
-                }
-                return changes.join("<br>");
             }
 
             // --- 2. AUTO-RESIZE NODE ---
@@ -253,7 +418,7 @@ app.registerExtension({
                 if (hasCompareControls && node.comparisonWrapper && node.comparisonWrapper.style.display !== 'none') {
                     baseH += node.comparisonWrapper.offsetHeight + 60;
                 }
-                if (hasSaveControls) baseH += 65;
+                if (hasSaveControls) baseH += 110 + (node.imgnrHistoryStrip?.element.offsetHeight || 0);
 
                 const targetWidth = data.width + widthPadding;
                 const targetHeight = data.height + baseH;
@@ -274,9 +439,9 @@ app.registerExtension({
                 this.previewContainerElement = null;
                 if (!this.properties) this.properties = {};
                 
-                if (!this.properties.imgnr_session_id) {
-                    this.properties.imgnr_session_id = Math.random().toString(36).substring(2, 15);
-                }
+                // Saved files are also reported to ComfyUI. Keep it from drawing its own preview next to ours.
+                this.hideOutputImages = true;
+                Object.defineProperty(this, "imgs", { get: () => undefined, set: () => {}, configurable: true });
                 
                 if (this.properties.imgnr_slider_val !== undefined) {
                     this.sliderVal = this.properties.imgnr_slider_val;
@@ -344,6 +509,32 @@ app.registerExtension({
                 this.infoBar = infoBar;
                 previewContainer.appendChild(infoBar);
 
+                // --- HISTORY ---
+                if (hasSaveControls) {
+                    this.imgnrHistoryStrip = createHistoryStrip({
+                        canSetReference: hasCompareControls,
+                        getState: () => ({
+                            history: this.imgnrHistory ?? [], current: this.persistedImageData, reference: this.persistedRefData,
+                            isHidden: !!this.properties.imgnr_history_hidden, isOff: !!this.properties.imgnr_history_off
+                        }),
+                        onShow: (image) => this.imgnrUseFromHistory(image, false),
+                        onSetReference: (image) => this.imgnrUseFromHistory(image, true),
+                        onTurnOnOff: () => {
+                            this.properties.imgnr_history_off = !this.properties.imgnr_history_off;
+                            ensureImageExists(this);
+                        },
+                        onToggle: () => {
+                            this.properties.imgnr_history_hidden = !this.properties.imgnr_history_hidden;
+                            ensureImageExists(this);
+                        },
+                        onClear: () => {
+                            this.imgnrHistory = [];
+                            this.imgnrRefresh();
+                        }
+                    });
+                    previewContainer.appendChild(this.imgnrHistoryStrip.element);
+                }
+
                 // --- COMPARISON WRAPPER ---
                 if (hasCompareControls) {
 
@@ -381,7 +572,8 @@ app.registerExtension({
 
                         // 3. Automatically Lock/Unlock to JSON based on Pin state
                         if (this.isPinned && hasRef) {
-                            this.properties["imgnr_locked_ref_data"] = this.persistedRefData;
+                            const { uri, width, height, params, meta } = this.persistedRefData;
+                            this.properties["imgnr_locked_ref_data"] = { uri, width, height, params, meta };
                         } else {
                             delete this.properties["imgnr_locked_ref_data"];
                         }
@@ -521,9 +713,17 @@ app.registerExtension({
                     statusLabel.textContent = "IMAGE NOT SAVED"; 
                     controls.appendChild(statusLabel);
 
+                    // The name for Save Now or the next autosave
+                    this.imgnrFilenameDisplay = createFilenameDisplay((next) => {
+                        this.imgnrIsSaveBlocked = next.isBlocked;
+                        this.updateUIState?.();
+                        this.onResize?.(this.size);
+                    });
+                    controls.appendChild(this.imgnrFilenameDisplay.element);
+
                     const saveBtn = document.createElement("button");
                     saveBtn.textContent = "SAVE NOW"; 
-                    saveBtn.title = "Direct Save Image outside of workflow with current settings.";
+                    saveBtn.title = "Direct Save Image outside of workflow with current settings.\nSaves the image that is shown, without an image number.\nLinked fields use the current value of the linked node, if it can be read.";
                     Object.assign(saveBtn.style, { 
                         cursor: "pointer", fontSize: "var(--comfy-textarea-font-size)", padding: "4px 15px", width: "auto",
                         background: "var(--component-node-widget-background)", color: "var(--component-node-foreground)", fontWeight: "bold", fontFamily: "Inter, Arial, sans-serif",
@@ -532,24 +732,38 @@ app.registerExtension({
                     controls.appendChild(saveBtn);
                     previewContainer.appendChild(controls);
 
+                    let isSaving = false; // Until the text on the button is back to normal
                     const updateUIState = () => {
                         const autosave = this.widgets.find(w => w.name === "autosave")?.value;
-                        if (this.savedFilename) {
-                            let prefix = "SAVED:";
-                            if (this.saveStatus === "overwritten") prefix = "File Exists, SAVED OVER:";
-                            else if (this.saveStatus === "saved_as") prefix = "File Exists, SAVED AS:";
-
-                            statusLabel.innerHTML = `${prefix}<br><span style="font-weight:normal; font-size:9px;">${this.savedFilename}</span>`;
-                            statusLabel.style.color = "var(--input-text)"; 
-                            statusLabel.title = this.savedFilename; 
+                        const image = this.persistedImageData;
+                        statusLabel.style.color = "var(--input-text)"; 
+                        statusLabel.title = "";
+                        if (image?.saveStatus === "error") {
+                            statusLabel.textContent = "SAVE FAILED";
+                            statusLabel.style.color = "#b24747";
+                            statusLabel.title = image.saveError || "Unknown error, see the console of ComfyUI";
+                        } else if (image?.savedFilename) {
+                            const prefixes = {
+                                overwritten: "File Exists, SAVED OVER:",
+                                saved_as: "File Exists, SAVED AS:",
+                                already_saved: "ALREADY SAVED:"
+                            };
+                            statusLabel.textContent = prefixes[image.saveStatus] || "SAVED:";
+                            for (const text of [image.savedFilename, image.saveNote]) {
+                                if (!text) continue;
+                                const line = document.createElement("div");
+                                line.textContent = text;
+                                Object.assign(line.style, { fontWeight: "normal", fontSize: "9px" });
+                                statusLabel.appendChild(line);
+                            }
+                            statusLabel.title = image.savedFilename; 
                         } else {
-                            statusLabel.style.color = "var(--input-text)"; 
-                            statusLabel.title = "";
                             statusLabel.textContent = autosave ? "AUTOSAVE" : "IMAGE NOT SAVED";
                         }
-                        saveBtn.disabled = !!autosave;
-                        saveBtn.style.opacity = autosave ? "0.5" : "1";
-                        saveBtn.style.cursor = autosave ? "default" : "pointer";
+                        const isOff = !!autosave || !image?.uri || this.imgnrIsSaveBlocked;
+                        saveBtn.disabled = isOff || isSaving;
+                        saveBtn.style.opacity = isOff ? "0.5" : "1";
+                        saveBtn.style.cursor = isOff ? "default" : "pointer";
                     };
                     
                     const autosaveWidget = this.widgets.find(w => w.name === "autosave");
@@ -559,60 +773,54 @@ app.registerExtension({
                     }
                     
                     saveBtn.onclick = async () => {
-                        const data = this.persistedImageData;
-                        if (!data || !data.uri) return;
+                        const image = this.persistedImageData;
+                        if (!image || !image.uri) return;
+                        const { uri } = image; // Another image can be selected while this one is being saved
+                        isSaving = true;
                         saveBtn.textContent = "Saving..."; saveBtn.disabled = true;
-                        
-                        const getVal = (name) => {
-                            const inputSlot = this.inputs?.find(i => i.name === name);
-                            if (inputSlot && inputSlot.link !== null) {
-                                if (data.params && data.params[name] !== undefined) return data.params[name];
-                            }
-                            const widget = this.widgets?.find(w => w.name === name);
-                            if (widget) return widget.value;
-                            if (data.params && data.params[name] !== undefined) return data.params[name];
-                            return undefined;
+
+                        const post = async (payload) => {
+                            const resp = await api.fetchApi("/imgnr/save_manual", { method: "POST", body: JSON.stringify(payload) });
+                            if (!resp.ok) throw new Error(`Server error ${resp.status}`);
+                            return await resp.json();
                         };
 
-                        let counterVal = getVal("counter");
-                        if (counterVal === undefined && data.current_counter !== undefined) {
-                            counterVal = data.current_counter;
+                        let buttonText = "Saved!";
+                        try {
+                            const { values, fromLastRun } = await getSaveValues(this,
+                                ["filename_prefix", "counter", "add_counter", "filename_extras", "overwrite", "embed_workflow"], image);
+
+                            let result = image.token ? await post({ ...values, token: image.token }) : { expired: true };
+                            if (result.expired) {
+                                // No longer in the memory of the server, so send the image itself
+                                const data = uri.startsWith("data:") ? uri : await toDataUri(await (await fetch(uri)).blob());
+                                result = await post({ ...values, image: data, prompt: image.meta?.prompt });
+                            }
+                            if (!result.success) throw new Error(result.message || "Unknown error");
+
+                            raiseCounter(this, result.new_counter);
+                            image.savedFilename = result.relative_path;
+                            image.saveStatus = result.save_status;
+                            onFilesSaved();
+                            image.saveNote = fromLastRun.length ? `(${fromLastRun.join(", ")} from last run)` : "";
+                        } catch (e) {
+                            buttonText = "Error";
+                            image.saveStatus = "error";
+                            image.saveError = e.message || String(e);
+                            alert("Save Failed: " + image.saveError);
                         }
 
-                        const payload = {
-                            node_id: this.id.toString(),
-                            image: data.uri,
-                            filename_prefix: getVal("filename_prefix"),
-                            counter: counterVal,
-                            add_counter: getVal("add_counter"),
-                            filename_extras: getVal("filename_extras"),
-                            overwrite: getVal("overwrite"),
-                            embed_workflow: getVal("embed_workflow")
-                        };
-                        
-                        try {
-                            const resp = await api.fetchApi("/imgnr/save_manual", { method: "POST", body: JSON.stringify(payload) });
-                            const result = await resp.json();
-                            if (result.success) {
-                                saveBtn.textContent = "Saved!";
-                                const cntWidget = this.widgets.find(w => w.name === "counter");
-                                if (cntWidget) cntWidget.value = result.new_counter;
-                                this.savedFilename = result.relative_path;
-                                this.saveStatus = result.save_status;
-                                updateUIState();
-                            } else {
-                                alert("Save Failed: " + result.message); saveBtn.textContent = "Error";
-                            }
-                        } catch (e) { saveBtn.textContent = "Error"; }
-                        
-                        setTimeout(() => { 
-                             if (!saveBtn.disabled) saveBtn.textContent = "SAVE NOW"; 
-                             else if (saveBtn.disabled && !this.widgets.find(w => w.name === "autosave")?.value) {
-                                saveBtn.textContent = "SAVE NOW"; saveBtn.disabled = false;
-                             } else { saveBtn.textContent = "SAVE NOW"; }
+                        updateUIState();
+                        this.imgnrHistoryStrip.update(); // Shows that it is saved
+                        saveBtn.textContent = buttonText;
+                        setTimeout(() => {
+                            isSaving = false;
+                            saveBtn.textContent = "SAVE NOW";
+                            updateUIState(); // Also switches the button on again, unless autosave is on
                         }, 2000);
                     };
 
+                    countQueuedRuns(this);
                     requestAnimationFrame(() => updateUIState());
                     this.updateUIState = updateUIState; 
                 }
@@ -641,7 +849,7 @@ app.registerExtension({
                 if (hasCompareControls && this.comparisonWrapper && this.comparisonWrapper.style.display !== 'none') {
                     minH += this.comparisonWrapper.offsetHeight || 110; 
                 }
-                if (hasSaveControls) minH += 65; 
+                if (hasSaveControls) minH += 110 + (this.imgnrHistoryStrip?.element.offsetHeight || 0);
 
                 if (size[1] < minH) size[1] = minH;
                 if (size[0] < 276) size[0] = 276;
@@ -674,20 +882,14 @@ app.registerExtension({
                     if (this.slider) this.slider.value = this.sliderVal;
                 }
 
-                // 4. Restore session images (Survives Tab Switching ONLY)
-                const sessionId = this.properties?.imgnr_session_id;
-                if (sessionId) {
-                    const cachedData = sessionImageCache.get(sessionId);
-                    if (cachedData) {
-                        if (cachedData.current) this.persistedImageData = cachedData.current;
-                        // Only load session reference if we aren't already pinned/locked
-                        if (!this.isPinned && cachedData.ref) {
-                            this.persistedRefData = cachedData.ref;
-                        }
-                    }
-                }
+                // 4. Clean up properties from older versions. A copy of a workflow also got a copy of this ID.
+                delete this.properties?.imgnr_session_id;
+                delete this.properties?.imgnr_persist_data;
                 
+                // 5. Restore session images (Survives Tab Switching ONLY). The workflow ID is known by then.
                 requestAnimationFrame(() => {
+                    restoreImages(this);
+                    this.updateUIState?.();
                     ensureImageExists(this);
                     setNodeSizeToImage(this);
                 });
@@ -696,61 +898,79 @@ app.registerExtension({
             // --- 7. EXECUTED (NEW IMAGE GENERATED) ---
             const onExecuted = nodeType.prototype.onExecuted;
             nodeType.prototype.onExecuted = function (message) {
-                const container = this.previewContainerElement;
-                if (!container) return;
+                const info = message?.imgnr_b64_previews?.[0];
+                // Results from another workflow are handled by the 'executed' listener at the top
+                if (info?.token && !isFromOtherWorkflow(info.workflow_id)) receiveResult(getCacheKey(this), message.imgnr_b64_previews);
+            };
 
-                if (message?.imgnr_b64_previews?.length) {
-                    const info = message.imgnr_b64_previews[0];
-                    if (info.image) {
-                        const newPayload = {
-                            uri: info.image,
-                            width: info.width || 0,
-                            height: info.height || 0,
-                            params: info.params || {},
-                            current_counter: info.current_counter,
-                            meta: info.meta 
-                        };
-
-                        // Comparison specific logic
-                        if (hasCompareControls) {
-                            if (!this.isPinned && this.persistedImageData) {
-                                 this.persistedRefData = this.persistedImageData;
-                            }
-                            
-                            // Immediately sync to JSON if we are pinned
-                            if (this.isPinned && this.persistedRefData) {
-                                this.properties["imgnr_locked_ref_data"] = this.persistedRefData;
-                            }
-                        } else {
-                            this.persistedRefData = null;
-                        }
-                        
-                        this.persistedImageData = null; 
-                        this.persistedImageData = newPayload;
-
-                        if (this.properties.imgnr_session_id) {
-                            sessionImageCache.set(this.properties.imgnr_session_id, {
-                                current: this.persistedImageData,
-                                ref: this.persistedRefData
-                            });
-                        }
-                        
-                        delete this.properties["imgnr_persist_data"];
-                        
-                        if (hasSaveControls) {
-                            if (info.current_counter !== undefined) {
-                                const cntWidget = this.widgets.find(w => w.name === "counter");
-                                if (cntWidget) cntWidget.value = info.current_counter;
-                            }
-                            this.savedFilename = info.saved_filename || null;
-                            this.saveStatus = info.save_status || null;
-                            if (this.updateUIState) this.updateUIState();
-                        }
-                    }
+            nodeType.prototype.imgnrShowRun = function (images, info) {
+                this.imgnrRequest = (this.imgnrRequest ?? 0) + 1; // An older image that is still loading is not shown anymore
+                if (!hasCompareControls) {
+                    this.persistedRefData = null;
+                } else if (!this.isPinned && this.persistedImageData) {
+                    this.persistedRefData = this.persistedImageData;
                 }
-                
+                this.persistedImageData = images[0];
+                this.imgnrLastToken = images[0].token;
+                if (hasSaveControls) {
+                    if (!this.properties.imgnr_history_off) this.imgnrHistory = addToHistory(this.imgnrHistory, images);
+                    raiseCounter(this, info.current_counter);
+                }
+                storeImages(this);
+
+                this.updateUIState?.();
                 ensureImageExists(this);
                 setNodeSizeToImage(this);
+                if (this.imgnrHistory?.length) removeExpiredImages(this);
+            };
+
+            /** The server memory has a limit, so it can drop images before the list is full. */
+            async function removeExpiredImages(node) {
+                try {
+                    const checked = node.imgnrHistory;
+                    const available = await getAvailable(checked);
+                    if (available.length === checked.length) return;
+                    // The list can have changed while waiting
+                    node.imgnrHistory = node.imgnrHistory.filter(image => available.includes(image) || !checked.includes(image));
+                    storeImages(node);
+                    ensureImageExists(node);
+                } catch (e) {
+                    console.warn("[IMGNR Preview] Could not check the history", e);
+                }
+            }
+
+            /** Shows an image of the history, or uses it as the reference. */
+            nodeType.prototype.imgnrUseFromHistory = async function (image, asReference) {
+                const request = this.imgnrRequest = (this.imgnrRequest ?? 0) + 1;
+                let isLoaded = false;
+                try { isLoaded = await loadImage(image); }
+                catch (e) {
+                    console.error("[IMGNR Preview] Could not load the image", e);
+                    return; // The server may be back later, so keep it in the list
+                }
+                if (request !== this.imgnrRequest) return storeImages(this); // Something else was chosen meanwhile
+
+                if (!isLoaded) {
+                    this.imgnrHistory = this.imgnrHistory.filter(i => i !== image);
+                    this.imgnrRefresh();
+                    if (this.dimsLabel) this.dimsLabel.textContent = "That image is no longer in memory";
+                    return;
+                }
+                if (asReference) {
+                    this.persistedRefData = image;
+                    this.isPinned = true; // Otherwise the next run replaces it
+                } else {
+                    this.persistedImageData = image;
+                }
+                this.imgnrRefresh();
+                setNodeSizeToImage(this);
+            };
+
+            /** Call this after setting persistedImageData from outside, for example after swapping nodes. */
+            nodeType.prototype.imgnrRefresh = function () {
+                storeImages(this);
+                this.updateUIState?.();
+                ensureImageExists(this);
             };
 
             // --- 8. HANDLE BYPASS/MUTE STATE VISUALS ---

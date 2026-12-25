@@ -5,6 +5,7 @@
 
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { isFromOtherWorkflow } from "./IMGNR_utils.js";
 
 // --- MAIN EXTENSION ---
 
@@ -41,6 +42,8 @@ app.registerExtension({
             nodeType.prototype.onExecuted = function (message) {
                 onExecuted?.apply(this, arguments);
                 
+                if (isFromOtherWorkflow(message?.workflow_id?.[0])) return;
+
                 // Handle Content Update (Populate Mode)
                 if (message?.text && Array.isArray(message.text) && message.text.length > 0) {
                     const targetWidget = this.widgets.find(w => w.name === "content");
@@ -50,30 +53,16 @@ app.registerExtension({
                     }
                 }
 
-                // Handle Status Update (Write Mode - Success/Error Feedback)
-                if (message?.status) {
-                    // Robustly find the status label element
-                    // It is inside the 'writeButton' DOM widget, first child of the container
+                // Handle Status Update (the node never writes files when the workflow runs)
+                const status = message?.status?.[0];
+                if (status) {
+                    // The status label is inside the 'writeButton' DOM widget, first child of the container
                     const writeWidget = this.widgets?.find(w => w.name === "writeButton");
-                    const container = writeWidget?.element;
-                    const statusLabel = container?.children?.[0]; // The status div is the first child
-
+                    const statusLabel = writeWidget?.element?.children?.[0];
                     if (statusLabel) {
-                        statusLabel.textContent = message.status.text;
-                        statusLabel.style.color = message.status.color || "var(--input-text)";
-                        statusLabel.title = message.status.title || "";
-                        
-                        // Optional: Reset after a delay if success
-                        if (message.status.text.includes("Success")) {
-                            setTimeout(() => {
-                                 // Check existence again in timeout
-                                 if (statusLabel.isConnected) { 
-                                     statusLabel.textContent = "READY TO SAVE";
-                                     statusLabel.style.color = "#888";
-                                     statusLabel.title = "";
-                                 }
-                            }, 4000);
-                        }
+                        statusLabel.textContent = status.text || "";
+                        statusLabel.style.color = status.color || "var(--input-text)";
+                        statusLabel.title = status.title || "";
                     }
                 }
             };
@@ -82,6 +71,15 @@ app.registerExtension({
 
     // 2. JS Logic (Inspect + Save Button)
     async nodeCreated(node) {
+        // DIY dropdowns with 'control=true': start on "fixed" instead of ComfyUI's "randomize".
+        // Loading a workflow sets the saved value after this.
+        if (node.comfyClass?.startsWith("DIY_")) {
+            for (const widget of node.widgets || []) {
+                const control = widget.linkedWidgets?.[0];
+                if (control?.name?.endsWith("control_after_generate")) control.value = "fixed";
+            }
+        }
+
         if (node.comfyClass === "DIYNodeWriter") {
             
             // --- A. INSPECT LOGIC ---
@@ -90,10 +88,12 @@ app.registerExtension({
                 node.onConnectionsChange = async function (type, index, isConnected, linkInfo, self) {
                     if (index !== inspectSlot || !isConnected || !linkInfo) return;
 
-                    const targetNode = app.graph.getNodeById(linkInfo.target_id);
+                    // node.graph is the subgraph if the node is inside one
+                    const graph = node.graph || app.graph;
+                    const targetNode = graph.getNodeById(linkInfo.target_id);
                     if (!targetNode) return;
 
-                    app.graph.removeLink(linkInfo.id);
+                    graph.removeLink(linkInfo.id);
 
                     const targetType = targetNode.type || targetNode.comfyClass || "";
                     console.log(`[DIY Nodes] Inspecting Node Type: ${targetType}`);
@@ -101,7 +101,7 @@ app.registerExtension({
                     // Reverse Load
                     if (targetType.startsWith("DIY_")) {
                         try {
-                            const response = await api.fetchApi(`/imgnr/diy/get_node_data?class_name=${targetType}`);
+                            const response = await api.fetchApi(`/imgnr/diy/get_node_data?class_name=${encodeURIComponent(targetType)}`);
                             if (response.ok) {
                                 const data = await response.json();
                                 const filenameWidget = node.widgets.find(w => w.name === "filename");
@@ -120,7 +120,7 @@ app.registerExtension({
                     if (targetInputName === "inspect") return;
 
                     try {
-                        const info = await api.fetchApi(`/object_info/${targetType}`);
+                        const info = await api.fetchApi(`/object_info/${encodeURIComponent(targetType)}`);
                         const json = await info.json();
                         let inputDef = json[targetType]?.input?.required?.[targetInputName] || json[targetType]?.input?.optional?.[targetInputName];
                         
@@ -167,15 +167,53 @@ app.registerExtension({
             statusLabel.textContent = "READY TO SAVE"; 
             container.appendChild(statusLabel);
 
-            // Save Button
-            const saveBtn = document.createElement("button");
-            saveBtn.textContent = "Write File";
-            Object.assign(saveBtn.style, { 
-                cursor: "pointer", fontSize: "12px", padding: "4px 10px", width: "90%",
-                height: "26px",  
-                marginTop: "2px"
-            });
-            container.appendChild(saveBtn);
+            // Buttons
+            const buttonRow = document.createElement("div");
+            Object.assign(buttonRow.style, { display: "flex", gap: "4px", width: "90%", marginTop: "2px" });
+            const addButton = (text, title, flex) => {
+                const btn = document.createElement("button");
+                btn.textContent = text;
+                btn.title = title;
+                Object.assign(btn.style, {
+                    cursor: "pointer", fontSize: "12px", padding: "4px 6px", height: "26px",
+                    flex, minWidth: "0", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis"
+                });
+                buttonRow.appendChild(btn);
+                return btn;
+            };
+            const saveBtn = addButton("Write File", "Write the text above to the selected file.", "2");
+            const loadBtn = addButton("Load New", "Look for new files that were copied into the DIY-nodes folder, and add their nodes.", "1");
+            container.appendChild(buttonRow);
+
+            const setStatus = (text, title, color = "var(--input-text)") => {
+                statusLabel.textContent = text;
+                statusLabel.title = title;
+                statusLabel.style.color = color;
+            };
+            // Same as pressing R: lets the browser know about new nodes and changed lists
+            const refreshNodes = async () => {
+                try { await app.refreshComboInNodes(); }
+                catch (e) { console.warn("[DIY Nodes] Could not refresh the node list, press R to refresh.", e); }
+            };
+
+            loadBtn.onclick = async () => {
+                loadBtn.disabled = true;
+                try {
+                    const resp = await api.fetchApi("/imgnr/diy/load_new", { method: "POST" });
+                    const result = await resp.json();
+                    if (result.added.length) await refreshNodes();
+                    const text = result.added.length ? `Added: ${result.added.join(", ")}` : "No new files found";
+                    if (result.errors.length) {
+                        setStatus(`${text} (${result.errors.length} skipped, see tooltip)`, result.errors.join("\n"), "red");
+                    } else {
+                        setStatus(text, text);
+                    }
+                } catch (e) {
+                    setStatus("API Error", String(e), "red");
+                    console.error(e);
+                }
+                loadBtn.disabled = false;
+            };
 
             // Click Handler
             saveBtn.onclick = async () => {
@@ -206,22 +244,24 @@ app.registerExtension({
 
                     if (result.success) {
                         saveBtn.textContent = "Success";
-                        statusLabel.style.color = "var(--input-text)";
                         
-                        if (result.is_new) {
-                            statusLabel.textContent = `Created: ${result.filename} (Restart Required)`;
-                            statusLabel.title = `File created. Restart ComfyUI to show node: DIY: ${result.filename}`;
+                        if (result.load_error) {
+                            setStatus("Written, but not loaded: see tooltip", result.load_error, "red");
+                        } else if (result.loaded) {
+                            await refreshNodes();
+                            setStatus(`Created: ${result.filename}`, "The new node can be used right away.");
+                        } else if (result.needs_restart) {
+                            setStatus(`Updated: ${result.filename} (Restart Required)`,
+                                "The sections or outputs have changed. Restart ComfyUI to update the node.");
                         } else {
-                            statusLabel.textContent = `Updated: ${result.filename} (Refresh Node)`;
-                            statusLabel.title = `File updated. Press (r) on DIY: ${result.filename} node to refresh values.`;
+                            setStatus(`Updated: ${result.filename} (Refresh Node)`,
+                                `File updated. Press (r) on DIY: ${result.filename} node to refresh values.`);
                         }
 
                     } else {
                         // SERVER VALIDATION ERROR
-                        saveBtn.textContent = "Invalid Syntax";
-                        statusLabel.style.color = "red";
-                        statusLabel.textContent = "Check Tooltip/Console";
-                        statusLabel.title = result.message; 
+                        saveBtn.textContent = "Not Written";
+                        setStatus("Check Tooltip/Console", result.message, "red");
                     }
                 } catch (e) {
                     saveBtn.textContent = "API Error";

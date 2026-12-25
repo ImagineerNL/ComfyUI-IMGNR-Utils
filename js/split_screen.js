@@ -250,14 +250,17 @@ function setGraphData(data) {
     const existing = app.graph.extra.IMGNR_SplitScreen || {};
     app.graph.extra.IMGNR_SplitScreen = { ...existing, ...data };
 }
+function rememberPosition() {
+    return app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.RememberPosition`);
+}
 function loadSavedPosition() {
-    const data = getGraphData();
+    const data = rememberPosition() ? getGraphData() : null;
     if (data && typeof data.splitX === "number") {
         return Math.max(50, Math.min(window.innerWidth - 50, data.splitX));
     }
     return window.innerWidth / 2;
 }
-function savePosition(x) { setGraphData({ splitX: Math.floor(x) }); }
+function savePosition(x) { if (rememberPosition()) setGraphData({ splitX: Math.floor(x) }); }
 
 function getDSValues(dsObj) {
     if (!dsObj) return { scale: 1, tx: 0, ty: 0 };
@@ -372,12 +375,30 @@ function teardownMenus() {
     }
 }
 
+// Split Screen only works in the classic view, so the button is hidden in Nodes 2.0
+const NODES_2_SETTING = "Comfy.VueNodes.Enabled";
+let isNodes2 = false;
+
+function updateButtonVisibility(button = document.querySelector(".imgnr-split-screen-btn")) {
+    if (button) button.style.display = isNodes2 ? "none" : "";
+}
+
+function setupNodes2Check() {
+    isNodes2 = !!app.ui.settings.getSettingValue(NODES_2_SETTING);
+    app.ui.settings.addEventListener(`${NODES_2_SETTING}.change`, (e) => {
+        isNodes2 = !!e.detail.value;
+        if (isNodes2 && isSplit) toggleSplitScreen();
+        updateButtonVisibility();
+    });
+}
+
 function setupToolbarButton() {
     const containerSelector = ".actionbar-container .flex.gap-2.mx-2";
     const addButton = (container) => {
         if (container.querySelector(".imgnr-split-screen-btn")) return;
         const wrapper = document.createElement("div");
         wrapper.className = "comfyui-button-group imgnr-split-screen-btn"; 
+        updateButtonVisibility(wrapper);
         const btn = document.createElement("button");
         btn.className = "comfyui-button primary"; 
         btn.title = "Toggle Split Screen (Shift+Click for Settings)"; 
@@ -475,21 +496,21 @@ function refreshSettings() {
     if (!isSplit || !secondaryCanvas) return;
     
     // 1. Interaction
-    const interactionEnabled = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.EnableInteraction`, true);
+    const interactionEnabled = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.EnableInteraction`);
     secondaryCanvas.allow_interaction = interactionEnabled;
     secondaryCanvas.allow_dragnodes = interactionEnabled;
     mirrorDOM.setInteraction(interactionEnabled);
     
     // 2. Background
-    const bgColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.CloneBgColor`, "#141414");
+    const bgColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.CloneBgColor`);
     secondaryCanvas.clear_background_color = bgColor;
     
     const w = document.getElementById("imgnr-split-wrapper");
     if (w) w.style.backgroundColor = bgColor;
     
     // 3. Labels
-    const labelColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelColor`, "#7a7a7a");
-    const labelSize = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelSize`, 10);
+    const labelColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelColor`);
+    const labelSize = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelSize`);
     
     if (labelOriginal) {
         labelOriginal.style.color = labelColor;
@@ -501,8 +522,8 @@ function refreshSettings() {
     }
     
     // 4. Line Color/Width
-    const userColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineColor`, "#d33");
-    const userWidth = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineWidth`, 4);
+    const userColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineColor`);
+    const userWidth = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineWidth`);
     if (separatorLine) {
         separatorLine.style.background = userColor;
         separatorLine.style.width = userWidth + "px";
@@ -592,7 +613,7 @@ function onMouseUp(e) {
     currentSplitX = pendingSplitX; 
     document.body.style.cursor = "default";
     savePosition(currentSplitX);
-    if (separatorLine) separatorLine.style.background = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineColor`, "#d33");
+    if (separatorLine) separatorLine.style.background = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineColor`);
     
     const wrapper = document.getElementById("imgnr-split-wrapper");
     if (wrapper) wrapper.style.pointerEvents = "auto";
@@ -703,12 +724,12 @@ function toggleSplitScreen() {
         originalBodyBg = document.body.style.background;
         originalOverflow = document.body.style.overflow;
 
-        const userColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineColor`, "#d33");
-        const userWidth = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineWidth`, 4);
-        const labelColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelColor`, "#7a7a7a");
-        const labelSize = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelSize`, 10);
-        const bgColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.CloneBgColor`, "#141414");
-        const allowInteract = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.EnableInteraction`, true);
+        const userColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineColor`);
+        const userWidth = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LineWidth`);
+        const labelColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelColor`);
+        const labelSize = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.LabelSize`);
+        const bgColor = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.CloneBgColor`);
+        const allowInteract = app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.EnableInteraction`);
 
         currentSplitX = loadSavedPosition();
         pendingSplitX = currentSplitX;
@@ -968,7 +989,8 @@ app.registerExtension({
     setup() {
         window.IMGNR_REFRESH_SPLIT_SCREEN = refreshSettings;
         
-        if (app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.Enabled`, true)) {
+        if (app.ui.settings.getSettingValue(`${PREFIX}.SplitScreen.Enabled`)) {
+            setupNodes2Check();
             setupToolbarButton();
             const originalLoadGraph = app.loadGraphData;
             app.loadGraphData = function(graphData) {

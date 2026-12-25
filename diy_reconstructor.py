@@ -1,26 +1,23 @@
 # IMGNR-Utils/diy_reconstructor.py
 # Handles recovery of missing DIY files via Placeholder creation or GitHub download.
 
+import asyncio
 import os
 import folder_paths
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
 import re
+from datetime import datetime
 from server import PromptServer
 from aiohttp import web
-import importlib
-import sys
 import shutil
 from . import IMGNR_constants as C
-
-# Import the core logic to trigger hot-reloading
-try:
-    from . import diy_nodes
-except ImportError:
-    diy_nodes = None
+from . import diy_nodes
 
 # --- CONSTANTS ---
 GITHUB_RAW_BASE = "https://raw.githubusercontent.com/ImagineerNL/ComfyUI-IMGNR-Utils/main/DIY-node-library/"
+DOWNLOAD_TIMEOUT = 10 # seconds
 TARGET_DIR = os.path.join(folder_paths.get_user_directory(), "IMGNR_Utils", "DIY-nodes")
 
 # Define the local library path (inside the custom node folder)
@@ -32,18 +29,37 @@ def sanitize_filename(filename):
     # Strictly allow only Alphanumeric, Underscore, Dash, Dot, Space
     return re.sub(r'[^\w\-. ]', '', filename)
 
-def create_placeholder(file_path, filename, headers):
+def create_placeholder(filename, headers):
+    """Returns the text of a placeholder file with the given column names."""
+    safe_headers = [h for h in (sanitize_filename(str(h)).strip() for h in headers) if h] or ["Column1"]
+    header_str = "; ".join([f"[{h}]" for h in safe_headers])
+    data_str = "; ".join(["Default"] * len(safe_headers))
+    return f"# Auto-Reconstructed Placeholder\n{header_str}\n{data_str}"
+
+def fetch_library_file(filename):
+    """
+    Returns the text of a file in the GitHub library, or None if it does not exist there.
+    Raises an error if GitHub can't be reached. Blocks, so run it in a thread.
+    """
+    url = GITHUB_RAW_BASE + urllib.parse.quote(filename)
     try:
-        safe_headers = [sanitize_filename(h) for h in headers]
-        header_str = "; ".join([f"[{h}]" for h in safe_headers])
-        data_str = "; ".join(["Default"] * len(safe_headers))
-        content = f"# Auto-Reconstructed Placeholder\n{header_str}\n{data_str}"
-        
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        return True, None
-    except Exception as e:
-        return False, str(e)
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response:
+            return response.read().decode('utf-8')
+    except urllib.error.HTTPError as e:
+        if e.code == 404: return None
+        raise
+
+def backup_file(file_path):
+    """Copies an existing file to <name>.txt.<date-time>.bak. Returns the name of the backup, or None."""
+    if not os.path.exists(file_path): return None
+    base = f"{file_path}.{datetime.now():%Y%m%d-%H%M%S}"
+    backup_path = f"{base}.bak"
+    nr = 1
+    while os.path.exists(backup_path):
+        backup_path = f"{base}_{nr}.bak"
+        nr += 1
+    shutil.copyfile(file_path, backup_path)
+    return os.path.basename(backup_path)
 
 def get_possible_filenames(base_name):
     """
@@ -108,22 +124,13 @@ async def reconstruct_check(request):
     if not raw_filename: return web.json_response({"exists": False})
     if not raw_filename.endswith(".txt"): raw_filename += ".txt"
 
-    candidates = get_possible_filenames(raw_filename)
-    
-    for cand in candidates:
-        url = f"{GITHUB_RAW_BASE}{cand}"
-        try:
-            # Need to encode spaces for URL
-            safe_url = url.replace(" ", "%20")
-            with urllib.request.urlopen(safe_url) as response:
-                if response.getcode() == 200:
-                    return web.json_response({
-                        "exists": True, 
-                        "url": url, 
-                        "found_name": cand # Tell frontend which one worked
-                    })
-        except:
-            continue
+    try:
+        for cand in get_possible_filenames(raw_filename):
+            if await asyncio.to_thread(fetch_library_file, cand) is not None:
+                # Tell frontend which one worked
+                return web.json_response({"exists": True, "found_name": cand})
+    except Exception as e:
+        return web.json_response({"exists": False, "error": f"GitHub could not be reached: {e}"})
 
     return web.json_response({"exists": False})
 
@@ -139,63 +146,54 @@ async def reconstruct_do(request):
     if not filename.endswith(".txt"): filename += ".txt"
     
     file_path = os.path.join(TARGET_DIR, filename)
-    msg = ""
-    was_recreated_scratch = False
-    
-    # 1. RESTORE LOCAL MODE
-    if action == "restore_local":
-        source_path = os.path.join(LOCAL_LIBRARY_DIR, filename)
-        try:
-            if os.path.exists(source_path):
-                shutil.copy2(source_path, file_path)
-                msg = f"Restored {filename} from Local Library."
-            else:
+
+    # 1. GET THE NEW TEXT (nothing is changed yet)
+    try:
+        if action == "restore_local":
+            source_path = os.path.join(LOCAL_LIBRARY_DIR, filename)
+            if not os.path.exists(source_path):
                 return web.json_response({"success": False, "message": f"File {filename} not found in local library."})
-        except Exception as e:
-            return web.json_response({"success": False, "message": f"Restore Failed: {str(e)}"})
+            with open(source_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            done = f"Restored '{filename}' from the local library."
 
-    # 2. DOWNLOAD MODE
-    elif action == "download":
-        url = f"{GITHUB_RAW_BASE}{filename}"
-        safe_url = url.replace(" ", "%20")
-        try:
-            with urllib.request.urlopen(safe_url) as response:
-                content = response.read().decode('utf-8')
-            
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(content)
-                
-            msg = f"Downloaded {filename} from GitHub."
-            
-        except Exception as e:
-            # FALLBACK TO SCRATCH
-            print(f"{C.WARN_PREFIX} [DIY Nodes] Download failed ({e}), attempting scratch creation.")
-            success, err = create_placeholder(file_path, filename, headers)
-            if success:
-                msg = f"{filename} not found on github, trying to recreate from scratch."
-                was_recreated_scratch = True
-            else:
-                return web.json_response({"success": False, "message": f"Download & Creation Failed: {err}"})
+        elif action == "download":
+            content = await asyncio.to_thread(fetch_library_file, filename)
+            if content is None:
+                return web.json_response({"success": False, "message": f"File {filename} not found on GitHub. Nothing was changed."})
+            is_valid, errors = diy_nodes.validate_text_content(content)
+            if not is_valid:
+                return web.json_response({"success": False, "message": "The downloaded file is not valid. Nothing was changed.\n" + "\n".join(errors)})
+            done = f"Downloaded '{filename}' from GitHub."
 
-    # 3. CREATE PLACEHOLDER MODE
-    elif action == "create":
-        success, err = create_placeholder(file_path, filename, headers)
-        if success:
-            msg = f"Created placeholder for {filename}."
-            was_recreated_scratch = True
+        elif action == "create":
+            content = create_placeholder(filename, headers)
+            done = f"Created a placeholder for '{filename}'. Edit it with the DIY Node Writer."
+
         else:
-            return web.json_response({"success": False, "message": f"Creation Failed: {err}"})
-    
-    else:
-        return web.json_response({"success": False, "message": "Invalid Action"})
+            return web.json_response({"success": False, "message": "Invalid Action"})
+    except Exception as e:
+        return web.json_response({"success": False, "message": f"Failed, nothing was changed: {e}"})
 
-    # 4. FINAL RESPONSE
-    final_msg = "Node restored; ComfyUI server needs to be restarted for node to be loaded; values and sections might still mismatch due to customizations by workflow owner."
-    print(f"{C.WARN_PREFIX} DIY {final_msg}")
-    return web.json_response({"success": True, "message": final_msg})
+    # 2. BACKUP AND WRITE
+    try:
+        backup = backup_file(file_path)
+    except Exception as e:
+        return web.json_response({"success": False, "message": f"Could not back up the existing file, so nothing was changed: {e}"})
+    try:
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception as e:
+        return web.json_response({"success": False, "message": f"Could not write '{filename}': {e}"})
+    if backup:
+        done += f" The old file was saved as '{backup}'."
 
-class DIYReconstructor:
-    def __init__(self): pass
-    
+    # 3. LOAD THE NODE
+    added, _ = diy_nodes.register_new_files()
+    loaded = filename in added
+
+    print(f"{C.LOG_PREFIX} [DIY Nodes] {done}")
+    return web.json_response({"success": True, "message": done, "loaded": loaded})
+
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}

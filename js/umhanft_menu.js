@@ -6,9 +6,12 @@
 // FIXED: Bulletproof Active/Bookmarked Extraction (checks title, type, settings API, and localStorage)
 // DIAGNOSTIC: Added verbose console logs for array extraction
 // NEW: Added bonus + marker for bookmarked or already present nodes
+// NEW: Replace a node, with its links
 
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { getAllNodes, getInputLink, getOutputLinks } from "./IMGNR_utils.js";
+import { replaceNode, showReport } from "./IMGNR_replace_node.js";
 
 const style = document.createElement("style");
 style.innerHTML = `
@@ -64,15 +67,11 @@ app.registerExtension({
 
             // Gather active nodes on canvas (Store internal ID, comfyClass, and Display Title)
             const activeNodes = [];
-            if (app.graph && app.graph._nodes) {
-                app.graph._nodes.forEach(n => {
-                    if (n) {
-                        if (n.type) activeNodes.push(n.type);
-                        if (n.title) activeNodes.push(n.title);
-                        if (n.comfyClass) activeNodes.push(n.comfyClass);
-                    }
-                });
-            }
+            getAllNodes().forEach(n => {
+                if (n.type) activeNodes.push(n.type);
+                if (n.title) activeNodes.push(n.title);
+                if (n.comfyClass) activeNodes.push(n.comfyClass);
+            });
 
             // Gather natively bookmarked nodes 
             let bookmarkedNodes = [];
@@ -131,8 +130,8 @@ app.registerExtension({
                     node_type: targetNode.type, 
                     node_title: targetNode.title || targetNode.type,
                     neighbors: {
-                        required_inputs: targetNode.outputs?.flatMap(o => o.links?.map(l => app.graph.links[l]?.type).filter(Boolean)) || [],
-                        provided_outputs: targetNode.inputs?.map(i => app.graph.links[i.link]?.type).filter(Boolean) || []
+                        required_inputs: targetNode.outputs?.flatMap((_, i) => getOutputLinks(targetNode, i).map(l => l.type)).filter(Boolean) || [],
+                        provided_outputs: targetNode.inputs?.map((_, i) => getInputLink(targetNode, i)?.type).filter(Boolean) || []
                     },
                     strict: app.ui.settings.getSettingValue(`${PREFIX}.UMHANFT.StrictMatch`),
                     strict_connected: app.ui.settings.getSettingValue(`${PREFIX}.UMHANFT.StrictConnected`),
@@ -169,7 +168,7 @@ app.registerExtension({
                 const menuItems = [
                     { content: "--- UMightHaveANodeForThat ---", disabled: true, className: "umhanft-header" },
                     { content: `Current: ${targetNode.title || targetNode.type} ${data.current_pack}`, disabled: true, className: "umhanft-header" },
-                    { content: "Select from list to spawn a copy", disabled: true, className: "umhanft-header" },
+                    { content: "Select from list to replace or place a node", disabled: true, className: "umhanft-header" },
                     { content: `( ✔= In workflow; '${bookmarkSvg}'= Bookmarked )`, disabled: true, className: "umhanft-header" },
                     null
                 ];
@@ -184,10 +183,25 @@ app.registerExtension({
 
                     menuItems.push({
                         content: `${activeBadge}${bookmarkBadge} ${alt.display} (${displayScore})`,
-                        callback: () => {
-                            const newNode = LiteGraph.createNode(alt.name);
-                            newNode.pos = [targetNode.pos[0] + 60, targetNode.pos[1] + 60];
-                            app.graph.add(newNode);
+                        has_submenu: true,
+                        submenu: {
+                            options: [
+                                {
+                                    content: "Replace (moves the links, keeps the old node muted)",
+                                    callback: (value, options, event) => {
+                                        const report = replaceNode(targetNode, alt.name);
+                                        if (report) showReport(report, event);
+                                    }
+                                },
+                                {
+                                    content: "Place next to it",
+                                    callback: () => {
+                                        const newNode = LiteGraph.createNode(alt.name);
+                                        newNode.pos = [targetNode.pos[0] + 60, targetNode.pos[1] + 60];
+                                        targetNode.graph.add(newNode); // The subgraph, if the node is inside one
+                                    }
+                                }
+                            ]
                         }
                     });
                 });
