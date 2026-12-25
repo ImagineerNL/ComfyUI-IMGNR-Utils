@@ -5,9 +5,11 @@
 # New: Extended with Lookup Table functionality & Security Fixes & Save Button
 
 import os
+import hashlib
 import folder_paths
 import re
 import json
+import nodes
 from server import PromptServer
 from aiohttp import web
 from . import IMGNR_constants as C
@@ -23,7 +25,8 @@ if not os.path.exists(target_dir):
         print(f"{C.ERR_PREFIX} [DIY Nodes] Error creating directory: {e}")
 
 # --- GLOBAL REGISTRY FOR API SECURITY ---
-CLASS_TO_FILE_MAP = {}
+CLASS_TO_FILE_MAP = {} # internal class name -> filename
+DIY_CLASSES = {}       # internal class name -> generated class
 
 # --- UTILITY: THE "ALWAYS VALID" WILDCARD ---
 class AnyType(str):
@@ -66,10 +69,17 @@ def validate_text_content(content):
     errors = []
     
     VALID_TYPES = {"string", "int", "float", "bool", "textbox"}
-    VALID_ATTRS = {"output", "default"}
+    VALID_ATTRS = {"output", "default", "control"}
     VALID_BOOLS = {"true", "false", "yes", "no", "0", "1", "on", "off"}
     
-    defined_names = set()
+    defined_names = {} # name -> number of times it is defined
+    
+    def define(name):
+        if name: defined_names[name] = defined_names.get(name, 0) + 1
+
+    def check_reference(line_nr, ref):
+        if defined_names.get(ref, 0) > 1:
+            errors.append(f"Line {line_nr}: '{ref}' in concat is defined more than once. Give each column its own name.")
     
     # --- PASS 1: Harvest Names ---
     for line in lines:
@@ -83,7 +93,7 @@ def validate_text_content(content):
                 try:
                     def_str = parts[0][1:-1] # remove []
                     _, name = def_str.split("=", 1)
-                    defined_names.add(name.strip())
+                    define(name.strip())
                 except: pass
             # Check Sections
             elif parts[0].startswith("["):
@@ -93,15 +103,21 @@ def validate_text_content(content):
                         clean = clean[1:-1]
                     # definition is before first semicolon
                     definition = clean.split(";")[0]
-                    if "=" in definition:
-                        name = definition.split("=")[0].strip()
-                        defined_names.add(name)
-                    else:
-                        defined_names.add(definition.strip())
+                    define(definition.split("=")[0].strip())
 
     # --- PASS 2: Detail Validation ---
     current_section_cols = 0
     inside_section = False
+    section_names = set()
+    # First column of the current section, checked once all of its rows are known
+    section = None
+
+    def finish_section():
+        if not section: return
+        if section["control"] and not section["rows"]:
+            errors.append(f"Line {section['line']}: 'control' only works for a section with a list of items.")
+        if section["default"] and section["rows"] and section["default"] not in section["rows"]:
+            errors.append(f"Line {section['line']}: Default '{section['default']}' is not in the list of '{section['name']}'.")
     
     for i, line in enumerate(lines):
         line = line.strip()
@@ -109,6 +125,8 @@ def validate_text_content(content):
         
         # A. HEADERS
         if line.startswith("["):
+            finish_section()
+            section = None
             # Bracket Balance (Basic check)
             if line.count("[") != line.count("]"):
                 errors.append(f"Line {i+1}: Unbalanced square brackets.")
@@ -124,10 +142,13 @@ def validate_text_content(content):
                         # Conditional Block - Just rudimentary check for now
                         if p.count("[") != p.count("]"):
                              errors.append(f"Line {i+1}: Unbalanced brackets inside conditional block '{p}'.")
+                        for ref in re.findall(r'\[([^\[\]]*)\]', re.sub(r'"[^"]*"', "", p)):
+                            check_reference(i+1, ref.strip())
                     elif p.startswith("[") and p.endswith("]"):
                         ref = p[1:-1].strip()
                         if ref not in defined_names:
                             errors.append(f"Line {i+1}: Unknown reference '{ref}' in concat.")
+                        check_reference(i+1, ref)
                     elif not (p.startswith('"') and p.endswith('"')):
                         errors.append(f"Line {i+1}: Invalid concat part '{p}'. Must be [Ref], {{Conditional}} or \"Text\".")
                 inside_section = False
@@ -137,15 +158,27 @@ def validate_text_content(content):
             inside_section = True
             current_section_cols = len(parts)
             
-            for part in parts:
+            for part_index, part in enumerate(parts):
                 clean = part.strip()
                 if clean.startswith("[") and clean.endswith("]"):
                     clean = clean[1:-1]
                 
                 sub_parts = [s.strip() for s in clean.split(";") if s.strip()]
                 
+                # Check Name
+                main_def = sub_parts[0] if sub_parts else ""
+                col_name = main_def.split("=", 1)[0].strip()
+                if not col_name:
+                    errors.append(f"Line {i+1}: Empty column name.")
+                    continue
+
+                if part_index == 0:
+                    if col_name in section_names:
+                        errors.append(f"Line {i+1}: Section '{col_name}' is defined more than once.")
+                    section_names.add(col_name)
+                    section = {"line": i+1, "name": col_name, "rows": [], "default": "", "control": False}
+
                 # Check Type
-                main_def = sub_parts[0]
                 col_type = "string"
                 if "=" in main_def:
                     _, type_str = main_def.split("=", 1)
@@ -161,26 +194,52 @@ def validate_text_content(content):
                         continue
                     k, v = attr.split("=", 1)
                     k = k.lower().strip()
-                    v = v.lower().strip()
+                    v = v.strip()
                     
                     if k not in VALID_ATTRS:
                         errors.append(f"Line {i+1}: Unknown attribute '{k}'.")
-                    elif k == "output":
-                        if v not in VALID_BOOLS:
-                            errors.append(f"Line {i+1}: Invalid boolean '{v}' for output.")
+                    elif k in ("output", "control"):
+                        if v.lower() not in VALID_BOOLS:
+                            errors.append(f"Line {i+1}: Invalid boolean '{v}' for {k}.")
+                        elif k == "control" and v.lower() in TRUE_WORDS:
+                            if part_index == 0: section["control"] = True
+                            else: errors.append(f"Line {i+1}: 'control' only works on the first column of a section.")
+                    elif k == "default":
+                        if not value_fits_type(v, col_type):
+                            errors.append(f"Line {i+1}: Default '{v}' is not a valid {col_type}.")
+                        elif part_index == 0:
+                            section["default"] = v
 
             continue
 
         # B. DATA ROWS
         if inside_section:
             cols = line.split(";")
+            if section: section["rows"].append(cols[0].strip())
             if len(cols) > current_section_cols:
                 errors.append(f"Line {i+1}: Too many values. Expected {current_section_cols}, found {len(cols)}.")
 
+    finish_section()
     return (len(errors) == 0, errors)
 
 # --- HELPER: TYPE CONVERSION ---
+TRUE_WORDS = ("true", "1", "yes", "on")
+FALSE_WORDS = ("false", "0", "no", "off")
+
+def value_fits_type(value, type_name):
+    """Checks a text value for a type as written in the file (int, float, bool, ...)."""
+    if type_name in ("int", "float"):
+        try:
+            float(clean_val_float(value))
+            return True
+        except ValueError:
+            return False
+    if type_name == "bool":
+        return value.lower() in TRUE_WORDS + FALSE_WORDS
+    return True
+
 def parse_type_def(header_part):
+    """Returns the definition of one column, or None if it has no name."""
     clean_part = header_part.strip()
     
     # Remove surrounding brackets if present for processing
@@ -191,13 +250,16 @@ def parse_type_def(header_part):
     sub_parts = [s.strip() for s in clean_part.split(";") if s.strip()]
     
     # The first part is always "Name" or "Name=Type"
-    main_def = sub_parts[0]
+    main_def = sub_parts[0] if sub_parts else ""
+    if not main_def.split("=", 1)[0].strip():
+        return None
     
     col_name = main_def
     col_type = "STRING"
     default_val = ""
     visible = True
-    is_textbox = False
+    default_text = "" # The default as written in the file
+    control = False   # Let ComfyUI pick the next or a random item for each run
 
     if "=" in main_def:
         name_str, type_str = main_def.split("=", 1)
@@ -222,23 +284,36 @@ def parse_type_def(header_part):
         if "=" in attr:
             k, v = attr.split("=", 1)
             k = k.strip().lower()
-            v = v.strip().lower()
-            if k == "output" and v in ["false", "no", "0"]:
+            v = v.strip()
+            if k == "output" and v.lower() in FALSE_WORDS:
                 visible = False
-            # We could handle default=... here if needed in future
+            elif k == "control" and v.lower() in TRUE_WORDS:
+                control = True
+            elif k == "default":
+                default_text = v
+                default_val = convert_value(v, "STRING" if col_type == "TEXTBOX" else col_type)
 
     return {
         "name": col_name, 
         "type": col_type, 
         "default": default_val, 
+        "default_text": default_text,
+        "control": control,
         "visible": visible
     }
 
 def convert_value(value_str, target_type):
+    # Real numbers (from a number field) have no thousands separators to interpret
+    if target_type in ("INT", "FLOAT") and isinstance(value_str, (int, float)):
+        try: return int(value_str) if target_type == "INT" else float(value_str)
+        except (ValueError, OverflowError): return 0 if target_type == "INT" else 0.0
+
     value_str = str(value_str).strip() # Ensure string
     if target_type == "INT":
+        # 1,920 or 1.234.567: thousands separators
+        if re.fullmatch(r"[+-]?[1-9]\d{0,2}([.,])\d{3}(\1\d{3})*", value_str):
+            return int(value_str.replace(",", "").replace(".", ""))
         try:
-            clean = value_str.replace(",", "").replace(".", "")
             return int(float(value_str.replace(",", "."))) 
         except:
             try: return int(float(clean_val_float(value_str)))
@@ -248,7 +323,7 @@ def convert_value(value_str, target_type):
         except: return 0.0
     elif target_type == "BOOLEAN":
         val = value_str.lower()
-        if val in ["true", "1", "yes", "on"]: return True
+        if val in TRUE_WORDS: return True
         return False
     return value_str
 
@@ -295,7 +370,8 @@ create_or_update_example("example.txt", [
     "# Creates 2 string and 1 int inputfield and does not send them to an output",
     "[firstname=string;output=false]",
     "[lastname=string;output=false]",
-    "[number=int;output=false]",
+    "# default= sets the start value of a field, or the selected item of a list",
+    "[number=int;output=false;default=1]",
     "",
     "# creates an output 'fullname' which sends the content of the inputfields", 
     "[concat=fullname];[firstname];\" \";[lastname];\"_nr\";[number]",
@@ -310,10 +386,14 @@ create_or_update_example("example.txt", [
     "# - Use ; to separate columns. Use [Section] for new sections in node",
     "# - All columns become outputs",
     "# - Supports =int, =float, =bool, =string (default)",
+    "# - Use default= for a start value: [Steps=int;default=20], or [Style;default=Oil] for a list",
+    "# - Use control=true to pick the next or a random item for each run: [Style;control=true]",
+    "#   This adds fields to the node. Adding it to an existing file can shift the values in saved workflows.",
     "# - Comments start with #",
     "# ",
     "# NOTES:",
-    "# Adding new files or [Sections] requires a Server Restart to update the node output slots.",
+    "# New files written with the DIY Node Writer can be used right away.",
+    "# Adding [Sections] or columns to an existing file requires a Server Restart to update the node output slots.",
     "# Editing items inside existing sections only requires a Refresh (R).",
     "# You can find more examples in custom_nodes/ComfyUI-IMGNR-Utils/DIY-node-library.",
     "# Copy them to User/IMGNR-Utils/DIY-nodes to edit and use."
@@ -376,6 +456,13 @@ async def save_diy_node(request):
                 "message": "Write Failed: File exists. Change filename or use Overwrite/Append."
             })
         
+        clash = find_name_clash(final_filename) if is_new_file else None
+        if clash:
+            return web.json_response({
+                "success": False,
+                "message": f"Write Failed: '{final_filename}' and the existing '{clash}' would become the same node. Choose another filename."
+            })
+
         # 4. Write
         write_mode = "w"
         if mode == "append" and not is_new_file:
@@ -393,10 +480,16 @@ async def save_diy_node(request):
 
         with open(full_path, write_mode, encoding="utf-8") as f:
             f.write(prefix + text_to_write)
+
+        # 5. Make the node available right away
+        added, errors = register_new_files() if is_new_file else ([], [])
             
         return web.json_response({
             "success": True, 
             "is_new": is_new_file, 
+            "loaded": final_filename in added,
+            "needs_restart": needs_restart(final_filename),
+            "load_error": "\n".join(e for e in errors if e.startswith(final_filename)),
             "filename": final_filename,
             "mode_used": "Append" if write_mode == "a" else "Overwrite"
         })
@@ -404,9 +497,42 @@ async def save_diy_node(request):
     except Exception as e:
         return web.json_response({"success": False, "message": str(e)})
 
+@PromptServer.instance.routes.post("/imgnr/diy/load_new")
+async def load_new_diy_nodes(request):
+    """Adds nodes for files that were copied into the folder by hand."""
+    added, errors = register_new_files()
+    return web.json_response({"added": added, "errors": errors})
+
+def resolve_outputs(class_name, values):
+    """
+    Calculates the outputs of a DIY node for the given field values, without running a workflow.
+    Raises ValueError if that is not possible.
+    """
+    cls = DIY_CLASSES.get(class_name)
+    if not cls:
+        raise ValueError(f"Unknown DIY node '{class_name}'.")
+    for key, spec in cls.INPUT_TYPES()["required"].items():
+        if key not in values:
+            raise ValueError(f"No value for '{key}'.")
+        if isinstance(spec[0], list) and values[key] not in spec[0]:
+            raise ValueError(f"'{values[key]}' is not in the list of '{key}'.")
+    return list(cls().select_item(**values))
+
+@PromptServer.instance.routes.post("/imgnr/diy/resolve")
+async def resolve_diy_node(request):
+    """Used by Save Now, to get the current output of a linked DIY node."""
+    data = await request.json()
+    try:
+        outputs = resolve_outputs(data.get("class_name", ""), data.get("values") or {})
+        return web.json_response({"success": True, "outputs": outputs})
+    except Exception as e:
+        return web.json_response({"success": False, "message": str(e)})
+
 # --- WRITER NODE ---
 class DIYNodeWriter:
-    DESCRIPTION = "Manage text definitions for DIY Nodes."
+    DESCRIPTION = """Manage text definitions for DIY Nodes.
+    Files are only written with the 'Write File' button. Running the workflow never changes a file.
+    In 'populate' mode, running loads the selected file into the text box."""
     
     def __init__(self):
         pass
@@ -415,8 +541,7 @@ class DIYNodeWriter:
     def INPUT_TYPES(s):
         existing_files = ["Create New > Use Filename Below"]
         if os.path.exists(target_dir):
-            found_files = [f for f in os.listdir(target_dir) if f.endswith('.txt')]
-            existing_files.extend(found_files)
+            existing_files.extend(list_diy_files())
 
         return {
             "required": {
@@ -438,7 +563,7 @@ class DIYNodeWriter:
                     "tooltip": "Use ; to separate columns. Use [Section] for new tables."
                 }),
             },
-            "hidden": {"prompt": "PROMPT", "extra_pnginfo": ""},
+            "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"},
         }
 
     RETURN_TYPES = (ANY,)
@@ -449,9 +574,25 @@ class DIYNodeWriter:
     OUTPUT_NODE = True
 
     def process_file(self, select_file, filename, content, mode, prompt=None, extra_pnginfo=None):
-        # This function handles the "Queue Prompt" execution to run the DIYNodeWriter.
-        # It replicates the logic of the API for consistency if used in a workflow.
-        
+        output = self._process_file(select_file, filename, content, mode)
+        # Lets the browser ignore the text if another workflow is open, with the same type of node under the same ID
+        try: output["ui"]["workflow_id"] = [str(extra_pnginfo["workflow"]["id"])]
+        except (KeyError, TypeError): pass
+        return output
+
+    def _process_file(self, select_file, filename, content, mode):
+        # Runs with the workflow. It only reads: files are written with the button (save_diy_node),
+        # so that a leftover node or someone else's workflow can't change your files.
+        if mode != "populate":
+            return {
+                "ui": {"status": [{
+                    "text": "Not written: press Write File",
+                    "color": "var(--input-text)",
+                    "title": "Running the workflow does not write files."
+                }]},
+                "result": ("*",)
+            }
+
         if select_file != "Create New > Use Filename Below":
             final_filename = select_file
         else:
@@ -463,60 +604,16 @@ class DIYNodeWriter:
         full_path = os.path.abspath(os.path.join(target_dir, final_filename))
         
         if not full_path.startswith(os.path.abspath(target_dir)):
-             return {"ui": {"text": [""]}, "result": ("*")}
+             return {"ui": {"text": [""]}, "result": ("*",)}
 
-        if mode == "populate":
-            if os.path.exists(full_path):
-                try:
-                    with open(full_path, "r", encoding="utf-8") as f:
-                        file_content = f.read()
-                    return {"ui": { "text": [file_content] }, "result": ("*")}
-                except Exception as e:
-                    return {"ui": {"text": [""]}, "result": ("*")}
-            else:
-                return {"ui": {"text": [""]}, "result": ("*")}
-        
-        # 3. Validation Logic (EXECUTION PATH)
-        is_valid, errors = validate_text_content(content)
-        if not is_valid:
-            error_msg = "\n".join(errors)
-            print(f"\n{C.ERR_PREFIX} [DIY Nodes] Validation Failed during execution:\n{error_msg}\n", flush=True)
-            # RAISE EXCEPTION TO SHOW MODAL
-            raise ValueError(f"DIY Node Writer Validation Failed:\n{error_msg}")
-
-        # Write/Append
-        new_lines = [line.strip() for line in content.splitlines() if line.strip()]
-        text_to_write = "\n".join(new_lines)
-
-        try:
-            if mode == "append":
-                if os.path.exists(full_path):
-                    with open(full_path, "r", encoding="utf-8") as f:
-                        old_content = f.read()
-                    prefix = "\n" if old_content and not old_content.endswith("\n") else ""
-                    with open(full_path, "a", encoding="utf-8") as f:
-                        f.write(prefix + text_to_write)
-                else:
-                    with open(full_path, "w", encoding="utf-8") as f:
-                        f.write(text_to_write)
-                msg = "Appended"
-            else: 
-                with open(full_path, "w", encoding="utf-8") as f:
-                    f.write(text_to_write)
-                msg = "Overwrote"
-
-            status_msg = f"Success: {msg} {full_path}"
-            print(f"\n{C.LOG_PREFIX} [DIY Nodes] {status_msg}")
-            
-            return {
-                "ui": {
-                    "status": {"text": "Success", "color": "var(--input-text)", "title": status_msg}
-                },
-                "result": ("*",)
-            }
-
-        except Exception as e:
-            raise ValueError(f"DIY Node Writer - Write Error: {e}")
+        file_content = ""
+        if os.path.exists(full_path):
+            try:
+                with open(full_path, "r", encoding="utf-8") as f:
+                    file_content = f.read()
+            except Exception as e:
+                print(f"{C.ERR_PREFIX} [DIY Nodes] Could not read {full_path}: {e}")
+        return {"ui": {"text": [file_content]}, "result": ("*",)}
 
 
 # --- DYNAMIC READER NODE LOGIC ---
@@ -524,6 +621,16 @@ class DIYNodeWriter:
 class DIYNodeBase:
     FUNCTION = "select_item"
     CATEGORY = "IMGNR/DIY nodes"
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        # Run again when the text file was edited, even if the inputs are the same
+        file_path = os.path.join(target_dir, CLASS_TO_FILE_MAP.get(cls.__name__, ""))
+        try:
+            with open(file_path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return "file not found"
 
     def select_item(self, **kwargs):
         # 1. LIVE RELOAD: Parse the file again to get latest values
@@ -538,8 +645,10 @@ class DIYNodeBase:
         sections = current_data.get("sections", {})
         concats = current_data.get("concats", [])
         
-        # 'context' holds the resolved values for every column (even hidden ones)
+        # 'context' holds the resolved values by name, for use in concats (even hidden ones)
         context = {} 
+        # 'slot_values' holds the same values by position, so that two sections can use the same column name
+        slot_values = {}
 
         # 2. Process Standard Inputs (Combos & Fields)
         for section_key in self.section_order:
@@ -554,6 +663,7 @@ class DIYNodeBase:
                 if not section_info: continue
 
             columns = section_info['columns']
+            column_keys = get_column_keys(section_key, columns)
             
             # Determine if this section is a Combo (has rows) or Widget (no rows)
             if len(section_info['data_rows']) > 0:
@@ -571,7 +681,9 @@ class DIYNodeBase:
                     if found_row and i < len(found_row):
                         val = found_row[i]
                     
-                    context[col_def['name']] = convert_value(val, col_type)
+                    val = convert_value(val, col_type)
+                    context[col_def['name']] = val
+                    slot_values[column_keys[i]] = val
             else:
                 # --- Widget Logic ---
                 # For sections with no rows, we expect the User Input to provide the value
@@ -580,7 +692,9 @@ class DIYNodeBase:
                 
                 # Store the primary input value
                 primary_col = columns[0]
-                context[primary_col['name']] = convert_value(input_val, primary_col['type'].replace("TEXTBOX", "STRING"))
+                val = convert_value(input_val, primary_col['type'].replace("TEXTBOX", "STRING"))
+                context[primary_col['name']] = val
+                slot_values[column_keys[0]] = val
 
         # 3. Process Concatenations
         # Use latest concat definitions from file (formulas can change without restart)
@@ -642,14 +756,23 @@ class DIYNodeBase:
                 
                 # ignore other formats as per instruction
             context[cat['name']] = final_str
+            slot_values[("concat", cat['name'])] = final_str
 
         # 4. Map Context to Outputs
         # We must return values in the exact order of RETURN_NAMES defined at startup
         results = []
-        for name in self.output_names_ordered:
-            results.append(context.get(name, ""))
+        for name, key in zip(self.output_names_ordered, self.output_keys):
+            results.append(slot_values.get(key, context.get(name, "")))
             
         return tuple(results)
+
+def get_column_keys(section_key, columns):
+    """Unique key per column: section, column name, and how often that name was used before in the section."""
+    keys = []
+    for i, col in enumerate(columns):
+        nth = sum(1 for c in columns[:i] if c['name'] == col['name'])
+        keys.append(("column", section_key, col['name'], nth))
+    return keys
 
 def parse_file_to_sections(file_path):
     parsed = { 
@@ -665,6 +788,7 @@ def parse_file_to_sections(file_path):
     except: return parsed
 
     current_section_name = None
+    column_positions = [0]
     default_section = "text"
     
     for line in lines:
@@ -693,7 +817,13 @@ def parse_file_to_sections(file_path):
             # CHECK FOR SECTION
             # It is a section header. Parse columns.
             if parts[0].startswith("[") and parts[0].endswith("]"):
-                cols_defs = [parse_type_def(p) for p in parts]
+                all_defs = [parse_type_def(p) for p in parts]
+                # Columns without a name are skipped, together with their values in the rows
+                column_positions = [i for i, d in enumerate(all_defs) if d]
+                cols_defs = [all_defs[i] for i in column_positions]
+                if not cols_defs:
+                    current_section_name = None
+                    continue
                 
                 current_section_name = cols_defs[0]['name']
                 parsed["order"].append(current_section_name)
@@ -707,15 +837,17 @@ def parse_file_to_sections(file_path):
         # DATA ROWS
         if current_section_name:
             row_values = [v.strip() for v in line.split(";")]
+            row_values = [row_values[i] for i in column_positions if i < len(row_values)]
             if row_values:
                 parsed["sections"][current_section_name]["dropdown_options"].append(row_values[0])
                 parsed["sections"][current_section_name]["data_rows"].append(row_values)
         elif not parsed["order"] and not parsed["concats"]:
             # Fallback for files without headers (legacy support/robustness)
             current_section_name = default_section
+            column_positions = [0]
             parsed["order"].append(current_section_name)
             parsed["sections"][current_section_name] = {
-                "columns": [{"name": default_section, "type": "STRING", "default": "", "visible": True}],
+                "columns": [parse_type_def(default_section)],
                 "dropdown_options": [], "data_rows": []
             }
             row_values = [v.strip() for v in line.split(";")]
@@ -724,6 +856,22 @@ def parse_file_to_sections(file_path):
 
     return parsed
 
+
+def get_class_name(filename_with_ext):
+    safe_name = filename_with_ext.replace(".", "_").replace(" ", "_")
+    return f"DIY_{safe_name}"
+
+def find_name_clash(filename_with_ext):
+    """Returns the existing file that would become the same node, such as 'My_File.txt' for 'My File.txt'."""
+    for other in list_diy_files():
+        if other != filename_with_ext and get_class_name(other) == get_class_name(filename_with_ext):
+            return other
+    return None
+
+def list_diy_files():
+    if not os.path.exists(target_dir): return []
+    # Sorted, so that the result is the same after every restart
+    return sorted(f for f in os.listdir(target_dir) if f.endswith('.txt'))
 
 def create_dynamic_node(filename_with_ext):
     file_path = os.path.join(target_dir, filename_with_ext)
@@ -735,7 +883,7 @@ def create_dynamic_node(filename_with_ext):
             "order": ["Error"],
             "sections": {
                 "Error": {
-                    "columns": [{"name": "Error", "type": "STRING", "default": "", "visible": True}],
+                    "columns": [parse_type_def("Error")],
                     "dropdown_options": ["File Empty or Invalid"],
                     "data_rows": [["File Empty or Invalid"]]
                 }
@@ -745,14 +893,16 @@ def create_dynamic_node(filename_with_ext):
 
     all_return_types = []
     all_return_names = []
+    output_keys = []
     real_types_for_desc = []
     
     # 1. Build Outputs from Sections
     for section_key in parsed_data["order"]:
         sec = parsed_data["sections"][section_key]
-        for col in sec["columns"]:
+        for col, key in zip(sec["columns"], get_column_keys(section_key, sec["columns"])):
             if col['visible']:
                 all_return_names.append(col['name'])
+                output_keys.append(key)
                 all_return_types.append(ANY)
                 real_types_for_desc.append(col['type'])
 
@@ -760,6 +910,7 @@ def create_dynamic_node(filename_with_ext):
     for cat in parsed_data["concats"]:
         if cat['visible']:
             all_return_names.append(cat['name'])
+            output_keys.append(("concat", cat['name']))
             all_return_types.append(ANY)
             real_types_for_desc.append("STRING")
 
@@ -778,7 +929,13 @@ def create_dynamic_node(filename_with_ext):
                 # COMBO MODE
                 opts = sec["dropdown_options"]
                 if not opts: opts = ["None"]
-                inputs["required"][key] = (opts, {"default": opts[0]})
+                first_col = sec["columns"][0]
+                default = first_col["default_text"] if first_col["default_text"] in opts else opts[0]
+                options = {"default": default}
+                if first_col["control"]:
+                    options["control_after_generate"] = True
+                    options["control_prefix"] = key # Unique field names, also with several of these sections
+                inputs["required"][key] = (opts, options)
             else:
                 # WIDGET MODE (Input Fields)
                 # Use the definition of the first column for the widget type
@@ -803,8 +960,12 @@ def create_dynamic_node(filename_with_ext):
         inputs["optional"] = {"inspect": (ANY, {"tooltip": "Connect DIY Node Writer"})}
         return inputs
 
-    safe_name = filename_with_ext.replace(".", "_").replace(" ", "_")
-    internal_class_name = f"DIY_{safe_name}"
+    internal_class_name = get_class_name(filename_with_ext)
+    if CLASS_TO_FILE_MAP.get(internal_class_name, filename_with_ext) != filename_with_ext:
+        # The first file keeps the plain name, because workflows use it
+        print(f"{C.WARN_PREFIX} [DIY Nodes] '{filename_with_ext}' and '{CLASS_TO_FILE_MAP[internal_class_name]}' "
+              f"would become the same node. '{filename_with_ext}' gets a different internal name. Better rename one of them.")
+        internal_class_name += "_" + hashlib.sha256(filename_with_ext.encode("utf-8")).hexdigest()[:6]
     CLASS_TO_FILE_MAP[internal_class_name] = filename_with_ext
 
     DynamicClass = type(
@@ -817,19 +978,66 @@ def create_dynamic_node(filename_with_ext):
             "OUTPUT_TOOLTIPS": tuple([f"{n} ({t})" for n, t in zip(all_return_names, real_types_for_desc)]),
             "node_data": parsed_data,
             "section_order": parsed_data["order"],
-            "output_names_ordered": all_return_names
+            "output_names_ordered": all_return_names,
+            "output_keys": output_keys
         }
     )
+    DIY_CLASSES[internal_class_name] = DynamicClass
     return DynamicClass, internal_class_name
 
 
 NODE_CLASS_MAPPINGS = {"DIYNodeWriter": DIYNodeWriter}
 NODE_DISPLAY_NAME_MAPPINGS = {"DIYNodeWriter": "DIY Node Writer (IMGNR)"}
 
-if os.path.exists(target_dir):
-    files = [f for f in os.listdir(target_dir) if f.endswith('.txt')]
-    for filename in files:
+def get_display_name(filename):
+    return f"DIY: {os.path.splitext(filename)[0]} (IMGNR)"
+
+def register_new_files():
+    """
+    Adds nodes for files that have none yet, so that no restart is needed.
+    Only call this from a route. Routes don't run at the same time as /object_info,
+    which would fail if the list of nodes changes while it is being read.
+    Returns (added filenames, error messages).
+    """
+    added, errors = [], []
+    known_files = set(CLASS_TO_FILE_MAP.values())
+    for filename in list_diy_files():
+        if filename in known_files: continue
+        clash = find_name_clash(filename)
+        if clash:
+            errors.append(f"{filename}: almost the same name as {clash}. Rename one of them.")
+            continue
+        try:
+            NodeClass, internal_name = create_dynamic_node(filename)
+            # ComfyUI sets this at startup, to show which pack a node comes from
+            if hasattr(DIYNodeWriter, "RELATIVE_PYTHON_MODULE"):
+                NodeClass.RELATIVE_PYTHON_MODULE = DIYNodeWriter.RELATIVE_PYTHON_MODULE
+            nodes.NODE_CLASS_MAPPINGS[internal_name] = NodeClass
+            nodes.NODE_DISPLAY_NAME_MAPPINGS[internal_name] = get_display_name(filename)
+            added.append(filename)
+        except Exception as e:
+            errors.append(f"{filename}: {e}")
+    return added, errors
+
+def needs_restart(filename):
+    """True if the inputs or outputs in the file no longer match the node that was made from it."""
+    for class_name, known_file in CLASS_TO_FILE_MAP.items():
+        if known_file != filename: continue
+        data = parse_file_to_sections(os.path.join(target_dir, filename))
+        cls = DIY_CLASSES[class_name]
+        return get_structure(data) != get_structure(cls.node_data)
+    return False
+
+def get_structure(data):
+    sections = [(key, [(c['name'], c['type'], c['visible'], c['control']) for c in data["sections"][key]["columns"]],
+                 len(data["sections"][key]["data_rows"]) > 0) for key in data["order"]]
+    return sections, [c['name'] for c in data["concats"]]
+
+for filename in list_diy_files():
+    # One bad file must not stop the other nodes from loading
+    try:
         NodeClass, internal_name = create_dynamic_node(filename)
-        clean_name = os.path.splitext(filename)[0]
         NODE_CLASS_MAPPINGS[internal_name] = NodeClass
-        NODE_DISPLAY_NAME_MAPPINGS[internal_name] = f"DIY: {clean_name} (IMGNR)"
+        NODE_DISPLAY_NAME_MAPPINGS[internal_name] = get_display_name(filename)
+    except Exception as e:
+        print(f"{C.ERR_PREFIX} [DIY Nodes] '{filename}' was skipped: {e}")

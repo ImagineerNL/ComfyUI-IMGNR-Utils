@@ -1,0 +1,35 @@
+# Example filenames for save nodes, with the date, size, model, seed, etc.
+# Update or edit to your own desire.
+# Place in User>IMGNR_Utils>DIY-nodes and press 'Load New' in the DIY Node Writer (or restart ComfyUI).
+# Node name: DIY: Save_Filename
+#
+# Link the output 'filename_prefix' to the 'filename_prefix' of a save node.
+# Names between % are filled in when you queue the workflow: %Node name.widget name%
+# - Node name: the type, the title or the 'Node name for S&R' (in the properties of the node).
+# - If your workflow uses another node, for example to load the model, add a line for it.
+#   Without a matching node, the text stays in the filename as it is.
+# - %width% and %height% are the size of the saved image.
+# - End a folder with /
+# ---------------------------------------------------
+[Folder];[folder_text;output=false]
+Date;%date:yyyy-MM-dd%/
+Year and month;%date:yyyy%/%date:MM%/
+Size;%width%x%height%/
+None;
+
+[Model];[model_text;output=false]
+None;
+Checkpoint;%CheckpointLoaderSimple.ckpt_name%
+Diffusion model;%UNETLoader.unet_name%
+
+[Details];[details_text;output=false]
+None;
+Seed;%KSampler.seed%
+Size;%width%x%height%
+Sampler;%KSampler.sampler_name%_%KSampler.scheduler%
+Steps and CFG;%KSampler.steps%steps_cfg%KSampler.cfg%
+Time;%date:hhmmss%
+
+[Name=string;default=image]
+
+[concat=filename_prefix];[folder_text];[Name];{"_";[model_text]};{"_";[details_text]}

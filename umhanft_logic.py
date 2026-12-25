@@ -13,39 +13,26 @@ from . import IMGNR_constants as C
 
 class UMHANFT_Logic:
     def __init__(self):
-        self.base_db_path = os.path.join(os.path.dirname(__file__), "node_signatures_base.json")
-        
-        # Use ComfyUI's official base_path
-        base_path = getattr(folder_paths, "base_path", os.path.dirname(folder_paths.__file__))
-        self.user_db_path = os.path.join(base_path, "user", "umhanft_signatures.json")
-        
-        try: os.makedirs(os.path.dirname(self.user_db_path), exist_ok=True)
-        except: pass
-
+        self.user_db_path = os.path.join(folder_paths.get_user_directory(), "IMGNR_Utils", "umhanft_signatures.json")
         self.signatures = {}
-        if os.path.exists(self.user_db_path):
-            self.signatures = self.load_combined_db()
-        
-        self.sync_check()
+        self.failed = set() # Nodes that can't be scanned, so that they don't cause a new scan every time
+        self.load_db()
+
+    def load_db(self):
+        try:
+            with open(self.user_db_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.signatures = dict(data["nodes"])
+            self.failed = set(data["failed"])
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print(f"{C.WARN_PREFIX} [UMHANFT] Could not read {self.user_db_path}, scanning again: {e}")
 
     def sync_check(self):
-        live_count = len(nodes.NODE_CLASS_MAPPINGS)
-        db_count = len(self.signatures)
-        if live_count != db_count:
-            print(f"{C.LOG_PREFIX} [UMHANFT] DB Sync Needed (Live: {live_count} vs DB: {db_count}). Scanning...")
+        """Scans the installed nodes, but only if other nodes are installed than at the last scan."""
+        if set(self.signatures) | self.failed != set(nodes.NODE_CLASS_MAPPINGS):
             self.scan_all()
-        else:
-            print(f"{C.LOG_PREFIX} [UMHANFT] Database loaded and synced ({db_count} nodes).")
-
-    def load_combined_db(self):
-        combined = {}
-        for path in [self.base_db_path, self.user_db_path]:
-            if os.path.exists(path):
-                try:
-                    with open(path, 'r', encoding='utf-8') as f:
-                        combined.update(json.load(f))
-                except: continue
-        return combined
 
     def ensure_hashable(self, data_list):
         if not data_list: return []
@@ -65,9 +52,9 @@ class UMHANFT_Logic:
         except: return "(Core)"
 
     def scan_all(self):
-        installed = nodes.NODE_CLASS_MAPPINGS
         user_scan = {}
-        for name, cls_obj in installed.items():
+        failed = set()
+        for name, cls_obj in list(nodes.NODE_CLASS_MAPPINGS.items()):
             try:
                 inputs_info = cls_obj.INPUT_TYPES()
                 required_inputs = inputs_info.get("required", {})
@@ -88,12 +75,16 @@ class UMHANFT_Logic:
                     "output_types": output_types,
                     "snr": str(snr_name)
                 }
-            except: continue
+            except Exception:
+                failed.add(name)
         
+        self.signatures = user_scan
+        self.failed = failed
+        print(f"{C.LOG_PREFIX} [UMHANFT] Scanned {len(user_scan)} nodes.")
         try:
+            os.makedirs(os.path.dirname(self.user_db_path), exist_ok=True)
             with open(self.user_db_path, 'w', encoding='utf-8') as f:
-                json.dump(user_scan, f, indent=2)
-            self.signatures = self.load_combined_db()
+                json.dump({"nodes": user_scan, "failed": sorted(failed)}, f, indent=2)
         except Exception as e:
             print(f"{C.ERR_PREFIX} [UMHANFT] Error writing DB to {self.user_db_path}: {e}")
 
@@ -105,8 +96,7 @@ class UMHANFT_Logic:
 
     def find_alternatives(self, target_node_type, target_title=None, neighbors=None, live_sig=None, strict=True, min_score=50, max_alts=15, strict_connected=False, debug_enabled=False, debug_filter="", active_nodes=None, bookmarked_nodes=None):
         
-        if len(self.signatures) != len(nodes.NODE_CLASS_MAPPINGS):
-            self.scan_all()
+        self.sync_check()
 
         target_sig = self.signatures.get(target_node_type)
         if not target_sig and live_sig:

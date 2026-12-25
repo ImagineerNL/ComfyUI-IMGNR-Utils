@@ -4,23 +4,17 @@
 // Image data transfer logic seamlessly passes images between swapped nodes.
 
 import { app } from "../../scripts/app.js";
+import { connectFromSource, connectToTarget, getInputLink, getOutputLinks, onWorkflowOpened } from "./IMGNR_utils.js";
 
 app.registerExtension({
     name: "Comfy.IMGNR.AutoSwapper",
     
-    // --- 1. ZOOM TO FIT LOGIC (Runs exactly once on initial load) ---
+    // --- 1. ZOOM TO FIT LOGIC (Runs once when a workflow is opened, not after undo or when switching tabs) ---
     async setup() {
         const PREFIX = "IMGNR";
-        const originalLoadGraphData = app.loadGraphData;
 
-        app.loadGraphData = async function (graphData, ...args) {
-            // Let ComfyUI do its native load first
-            const result = await originalLoadGraphData.apply(this, [graphData, ...args]);
-
-            let doZoom = false;
-            try {
-                doZoom = app.ui.settings.getSettingValue(`${PREFIX}.UX.ZoomToFit`, false);
-            } catch(e) { }
+        onWorkflowOpened(() => {
+            const doZoom = app.ui.settings.getSettingValue(`${PREFIX}.UX.ZoomToFit`);
 
             if (doZoom && app.canvas && app.graph) {
                 // Wait for layout to settle
@@ -63,9 +57,7 @@ app.registerExtension({
                     app.canvas.setDirty(true, true);
                 }, 100);
             }
-
-            return result;
-        };
+        });
     },
 
     // --- 2. RIGHT CLICK MENU REWRITER ---
@@ -81,17 +73,12 @@ app.registerExtension({
                 if (getExtraMenuOptions) getExtraMenuOptions.apply(this, arguments);
 
                 // Check settings toggle
-                let enableMenu = true;
-                try {
-                    enableMenu = app.ui.settings.getSettingValue("IMGNR.UX.EnableContextMenu", true);
-                } catch(e) {}
-
-                if (!enableMenu) return;
+                if (!app.ui.settings.getSettingValue("IMGNR.UX.EnableContextMenu")) return;
 
                 // --- PERFORM SWAP LOGIC ---
                 const performSwap = (targetType) => {
                     const canvas = app.canvas;
-                    const graph = app.graph;
+                    const graph = this.graph; // The subgraph, if the node is inside one
                     
                     // 1. Create the new node
                     const newNode = LiteGraph.createNode(targetType);
@@ -104,12 +91,11 @@ app.registerExtension({
                     if (this.bgcolor) newNode.bgcolor = this.bgcolor;
 
                     // 3. Match Widgets (Crucial for retaining filename_prefix strings)
-                    if (this.widgets && newNode.widgets) {
-                        for (let i = 0; i < this.widgets.length; i++) {
-                            if (newNode.widgets[i] && this.widgets[i].value !== undefined) {
-                                newNode.widgets[i].value = this.widgets[i].value;
-                            }
-                        }
+                    // By name: the same position can be a completely different setting
+                    for (const widget of newNode.widgets ?? []) {
+                        if (widget.name === "base64Preview") continue;
+                        const oldWidget = this.widgets?.find(w => w.name === widget.name);
+                        if (oldWidget?.value !== undefined) widget.value = oldWidget.value;
                     }
 
                     // 4. Image Data Transfer (So images don't vanish on swap)
@@ -126,7 +112,9 @@ app.registerExtension({
                     // Transfer from IMGNR Node -> IMGNR Node
                     if (this.persistedImageData) {
                         newNode.persistedImageData = this.persistedImageData;
+                        newNode.imgnrHistory = this.imgnrHistory; // The No Save node ignores this
                     }
+                    if (this.properties?.imgnr_history_off && newNode.imgnrRefresh) newNode.properties.imgnr_history_off = true;
                     // Transfer from IMGNR Node -> Core Node
                     if (this.persistedImageData && (targetType === "PreviewImage" || targetType === "SaveImage")) {
                         newNode.imgs = [new Image()];
@@ -134,36 +122,24 @@ app.registerExtension({
                     }
 
                     graph.add(newNode);
+                    newNode.imgnrRefresh?.(); // Now it has an ID, so the image can be stored
 
-                    // 5. Reconnect Inputs
-                    if (this.inputs) {
-                        for (let i = 0; i < this.inputs.length; i++) {
-                            const input = this.inputs[i];
-                            if (input.link !== null) {
-                                const link = graph.links[input.link];
-                                if (link && newNode.inputs[i]) {
-                                    const originNode = graph.getNodeById(link.origin_id);
-                                    if (originNode) originNode.connect(link.origin_slot, newNode, i);
-                                }
-                            }
-                        }
+                    // 5. Reconnect Inputs (by name)
+                    for (let i = 0; i < (this.inputs?.length ?? 0); i++) {
+                        const link = getInputLink(this, i);
+                        const target = newNode.inputs?.findIndex(input => input.name === this.inputs[i].name) ?? -1;
+                        if (link && target !== -1) connectFromSource(link, newNode, target);
                     }
 
-                    // 6. Reconnect Outputs
-                    if (this.outputs) {
-                        for (let i = 0; i < this.outputs.length; i++) {
-                            const output = this.outputs[i];
-                            if (output.links && output.links.length > 0) {
-                                const links = [...output.links];
-                                for (let j = 0; j < links.length; j++) {
-                                    const link = graph.links[links[j]];
-                                    if (link && newNode.outputs[i]) {
-                                        const targetNode = graph.getNodeById(link.target_id);
-                                        if (targetNode) newNode.connect(i, targetNode, link.target_slot);
-                                    }
-                                }
-                            }
-                        }
+                    // 6. Reconnect Outputs (by name, otherwise the first one of the same type)
+                    for (let i = 0; i < (this.outputs?.length ?? 0); i++) {
+                        const output = this.outputs[i];
+                        const links = getOutputLinks(this, i);
+                        if (!links.length) continue;
+                        let target = newNode.outputs?.findIndex(o => o.name === output.name) ?? -1;
+                        if (target === -1) target = newNode.outputs?.findIndex(o => o.type === output.type) ?? -1;
+                        if (target === -1) continue;
+                        for (const link of links) connectToTarget(link, newNode, target);
                     }
 
                     // 7. Delete Original safely

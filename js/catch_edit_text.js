@@ -6,19 +6,90 @@
 // FIXED: Zooming (Scroll) passthrough to LiteGraph canvas over text widgets
 
 import { app } from "../../../scripts/app.js";
+import { getAllNodes, getInputLink, isFromOtherWorkflow } from "./IMGNR_utils.js";
+
+const NODE_NAME = "CatchEditTextNode";
+const BLOCK = "use_edit_block_inputnode";
+const MODE_ACTIVE = 0;
+const MODE_MUTED = 2; // LiteGraph.NEVER
+
+const getAction = (node) => node.widgets?.find(w => w.name === "action");
+const getTextInputIndex = (node) => node.inputs?.findIndex(i => i.name === "input_text") ?? -1;
+
+function getConnectedNode(node) {
+    const index = getTextInputIndex(node);
+    const link = index === -1 ? null : getInputLink(node, index);
+    return link ? node.graph?.getNodeById(link.origin_id) ?? null : null;
+}
+
+function updateTitleColor(node) {
+    const mode = getAction(node)?.value ?? "use_input";
+    const useColor = node.widgets?.find(w => w.name === "use_status_color")?.value ?? true;
+
+    if (!useColor) node.color = undefined; // Default theme color
+    else if (mode === "use_input") node.color = "#2d4a2d"; // Forest Green
+    else if (mode === BLOCK) node.color = "#5e2424"; // Muted Red
+    else node.color = "#5e5e24"; // Muted Gold/Olive
+
+    node.setDirtyCanvas(true, true);
+}
+
+/**
+ * 'Block' mutes the connected node. Its own mode is remembered in the workflow and restored afterwards.
+ * Only call this after a change by the user, never while loading.
+ */
+function updateBlockedNode(node, previousAction) {
+    const isBlocking = getAction(node)?.value === BLOCK;
+    const connected = getConnectedNode(node);
+    let remembered = node.properties.imgnr_blocked_node;
+    if (remembered && String(remembered.owner) !== String(node.id)) {
+        // This node is a copy. The remembered node belongs to the original.
+        delete node.properties.imgnr_blocked_node;
+        remembered = undefined;
+    }
+
+    if (remembered && (!isBlocking || String(connected?.id) !== String(remembered.id))) {
+        const blocked = node.graph?.getNodeById(remembered.id);
+        if (blocked?.mode === MODE_MUTED) blocked.mode = remembered.mode;
+        delete node.properties.imgnr_blocked_node;
+    } else if (!remembered && !isBlocking && previousAction === BLOCK && connected?.mode === MODE_MUTED) {
+        // Older workflows did not remember the mode
+        connected.mode = MODE_ACTIVE;
+    }
+
+    if (isBlocking && connected && !node.properties.imgnr_blocked_node) {
+        node.properties.imgnr_blocked_node = { owner: node.id, id: connected.id, mode: connected.mode };
+        connected.mode = MODE_MUTED;
+    }
+}
+
+/** Only nodes from older workflows that use 'block' still show it. */
+function updateActionList(node) {
+    const action = getAction(node);
+    if (!action?.options || !Array.isArray(action.options.values)) return;
+    action.options.values = action.options.values.filter(v => v !== BLOCK);
+    if (node.imgnrShowBlock) action.options.values.push(BLOCK);
+}
 
 app.registerExtension({
     name: "Comfy.CatchEditTextNode.JS", 
 
+    // Pressing R gives all dropdowns their full list again
+    refreshComboInNodes() {
+        for (const node of getAllNodes()) {
+            if (node.type === NODE_NAME) updateActionList(node);
+        }
+    },
+
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
-        if (nodeData.name === "CatchEditTextNode") {
+        if (nodeData.name === NODE_NAME) {
 
             const onNodeCreated = nodeType.prototype.onNodeCreated;
             nodeType.prototype.onNodeCreated = function () {
                 const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
                 
                 const node = this;
-                const actionWidget = node.widgets.find(w => w.name === "action");
+                const actionWidget = getAction(node);
                 const colorToggleWidget = node.widgets.find(w => w.name === "use_status_color");
 
                 // ---  DISABLE NATIVE BROWSER TOOLTIP ---
@@ -33,45 +104,7 @@ app.registerExtension({
                 }
                 // -------------------------------------------
 
-                // --- HELPER: Set Upstream Mode & Visuals ---
-                const updateStatus = () => {
-                    const mode = actionWidget ? actionWidget.value : "use_input";
-                    const useColor = colorToggleWidget ? colorToggleWidget.value : true;
-
-                    // 1. Logic: Handle Upstream Mode
-                    if (node.inputs && node.inputs[0] && node.inputs[0].link !== null) {
-                        const linkInfo = app.graph.links[node.inputs[0].link];
-                        if (linkInfo) {
-                            const originNode = app.graph.getNodeById(linkInfo.origin_id);
-                            if (originNode) {
-                                // Hard Mute = Mode 2 (Never)
-                                // Soft Mute & Input = Mode 0 (Always/Normal)
-                                const targetMode = (mode === "use_edit_block_inputnode") ? 2 : 0;
-                                
-                                if (originNode.mode !== targetMode) {
-                                    originNode.mode = targetMode;
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. Visuals: Update Title Bar Color
-                    if (useColor) {
-                        if (mode === "use_input") {
-                            node.color = "#2d4a2d"; // Forest Green
-                        } else if (mode === "use_edit_mute_input") {
-                            node.color = "#5e5e24"; // Muted Gold/Olive
-                        } else {
-                            node.color = "#5e2424"; // Muted Red
-                        }
-                    } else {
-                        // Reset to default theme color
-                        node.color = undefined;
-                    }
-
-                    // Force Canvas Redraw
-                    node.setDirtyCanvas(true, true);
-                };
+                updateActionList(node);
 
                 // --- WIDGET CALLBACKS ---
                 
@@ -79,7 +112,10 @@ app.registerExtension({
                 if (actionWidget) {
                     const originalCallback = actionWidget.callback;
                     actionWidget.callback = function (value) {
-                        updateStatus();
+                        const previousAction = node.imgnrAction;
+                        node.imgnrAction = actionWidget.value;
+                        updateBlockedNode(node, previousAction);
+                        updateTitleColor(node);
                         if (originalCallback) {
                             return originalCallback.apply(this, arguments);
                         }
@@ -90,17 +126,15 @@ app.registerExtension({
                 if (colorToggleWidget) {
                     const originalCallback = colorToggleWidget.callback;
                     colorToggleWidget.callback = function (value) {
-                        updateStatus();
+                        updateTitleColor(node);
                         if (originalCallback) {
                             return originalCallback.apply(this, arguments);
                         }
                     };
                 }
                     
-                // Trigger once on startup
-                setTimeout(() => {
-                    updateStatus();
-                }, 100);
+                // Trigger once on startup. Only the color: the connected node keeps the mode it was saved with.
+                setTimeout(() => updateTitleColor(node), 100);
 
                 // --- NEW: Scroll Passthrough & Glass Pane Setup ---
                 requestAnimationFrame(() => {
@@ -139,18 +173,35 @@ app.registerExtension({
                 return r;
             };
 
+            // --- LOADING ---
+            // ComfyUI also reports all connections while loading. Those must not change any modes.
+            const configure = nodeType.prototype.configure;
+            nodeType.prototype.configure = function (info) {
+                this.imgnrIsLoading = true;
+                try {
+                    return configure.apply(this, arguments);
+                } finally {
+                    this.imgnrIsLoading = false;
+                    this.imgnrAction = getAction(this)?.value;
+                    this.imgnrShowBlock = this.imgnrAction === BLOCK;
+                    updateActionList(this);
+                }
+            };
+
             // --- AUTO-SWITCH ON CONNECT ---
             const onConnectionsChange = nodeType.prototype.onConnectionsChange;
             nodeType.prototype.onConnectionsChange = function (type, index, connected, link_info, ioSlot) {
                 if (onConnectionsChange) onConnectionsChange.apply(this, arguments);
-                
-                // If connecting input (index 0), switch to "use_input"
-                if (type === 1 && index === 0 && connected) {
-                    const actionWidget = this.widgets.find(w => w.name === "action");
-                    if (actionWidget && actionWidget.value !== "use_input") {
-                        actionWidget.value = "use_input";
-                        if (actionWidget.callback) actionWidget.callback("use_input");
-                    }
+                if (this.imgnrIsLoading || type !== 1 || index !== getTextInputIndex(this)) return;
+
+                const actionWidget = getAction(this);
+                if (connected && actionWidget && actionWidget.value !== "use_input") {
+                    // A new connection switches to "use_input"
+                    actionWidget.value = "use_input";
+                    if (actionWidget.callback) actionWidget.callback("use_input");
+                } else {
+                    // Release a blocked node when its link is removed
+                    updateBlockedNode(this, this.imgnrAction);
                 }
             };
 
@@ -158,7 +209,8 @@ app.registerExtension({
             const onExecuted = nodeType.prototype.onExecuted;
             nodeType.prototype.onExecuted = function (message) {
                 onExecuted?.apply(this, arguments);
-                 if (message?.text && Array.isArray(message.text) && message.text.length > 0) {
+                if (isFromOtherWorkflow(message?.workflow_id?.[0])) return;
+                if (message?.text && Array.isArray(message.text) && message.text.length > 0) {
                     const newText = message.text[0];
                     const targetWidget = this.widgets.find(w => w.name === "editable_text_widget");
                     if (targetWidget && targetWidget.value !== newText) {

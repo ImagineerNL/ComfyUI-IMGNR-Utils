@@ -17,10 +17,11 @@ class CatchEditTextNode:
     Modes:
     - Use Input: Passes the connected input to output. 
     Updates the textbox with the input.
-    - Use_edit_mute_input: Ignores the input signal. 
-    Outputs the text currently in the textbox.
-    - Use_edit_BLOCK_inputnode: Actively prevents the 
-    previous node from executing. Uses the widget text.
+    - Use_edit_mute_input: Outputs the text currently in the 
+    textbox. The connected node does not run, unless another 
+    node needs it.
+    - Use_edit_BLOCK_inputnode (older workflows only): Also
+    mutes the connected node itself, for all nodes that use it.
 
     Use statuscolor toggle to show mode on node header.
     """
@@ -30,11 +31,8 @@ class CatchEditTextNode:
         widget_default_text = (
             "Catches and shows any text being created by a previous node\n"
             "Enables editing the text for subsequent runs.\n"
-            "Mute: mutes connected input node.\n"
-            "If inputnode is forced to run,\n"
-            "(e.g. randomize seed or other connected output to that node),\n"
-            "the input node still runs but the catcher ignores it.\n"
-            "Block: actively prevents previous node from running.\n"
+            "Mute: uses the text in this box. The connected node does not run,\n"
+            "unless another node also needs it.\n"
             "Use statuscolor toggle to show mode on node header."
         )
         return {
@@ -45,10 +43,12 @@ class CatchEditTextNode:
                     #"tooltip": ""
                 }),
                 "action": (
+                    # The browser hides 'block' for new nodes. It stays in this list, because
+                    # ComfyUI would reject existing workflows that use it.
                     ["use_input", "use_edit_mute_input", "use_edit_block_inputnode"],
                     {
                         "default": "use_input",
-                        "tooltip": "Mode Selector"
+                        "tooltip": "use_input: pass the connected text through.\nuse_edit_mute_input: use the text in the box, the connected node does not run."
                     }
                 ),
                 "use_status_color": ("BOOLEAN", {
@@ -60,12 +60,14 @@ class CatchEditTextNode:
                  "input_text": ("STRING", {
                      "default": "", 
                      "forceInput": True,
+                     "lazy": True, # Lets check_lazy_status decide if the connected node has to run
                      "tooltip": "Connect here"
                  })
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
                 "extra_pnginfo": "",
+                "workflow_info": "EXTRA_PNGINFO",
             },
         }
 
@@ -84,7 +86,8 @@ class CatchEditTextNode:
     # --------------------------------------------------------------
     def check_lazy_status(self, action, **kwargs):
         val = action[0] if isinstance(action, list) else action
-        if val == "use_input":
+        # Without a connection, 'input_text' is not in kwargs. ComfyUI gives an error if we ask for it then.
+        if val == "use_input" and "input_text" in kwargs:
             return ["input_text"]
         return []
 
@@ -106,7 +109,15 @@ class CatchEditTextNode:
             return None
 
     # --- Main Processing Function ---
-    def process_text(self, editable_text_widget, action, use_status_color, unique_id=None, extra_pnginfo=None, input_text=None):
+    def process_text(self, editable_text_widget, action, use_status_color, unique_id=None, extra_pnginfo=None, input_text=None, workflow_info=None):
+        output = self._process_text(editable_text_widget, action, use_status_color, unique_id, extra_pnginfo, input_text)
+        # Lets the browser ignore the text if another workflow is open, with the same type of node under the same ID
+        info = workflow_info[0] if isinstance(workflow_info, list) and workflow_info else workflow_info
+        try: output["ui"]["workflow_id"] = [str(info["workflow"]["id"])]
+        except (KeyError, TypeError): pass
+        return output
+
+    def _process_text(self, editable_text_widget, action, use_status_color, unique_id=None, extra_pnginfo=None, input_text=None):
         # Safe fallback: get current widget text immediately
         curr_widget_text = editable_text_widget[0] if isinstance(editable_text_widget, list) else editable_text_widget
 
@@ -141,7 +152,12 @@ class CatchEditTextNode:
         output_text = ""
         text_for_widget_update = None
 
-        if curr_action == "use_input":
+        if curr_action == "use_input" and input_text is None:
+            # Nothing connected: keep the text in the box
+            output_text = curr_widget_text
+            print(f"{C.LOG_PREFIX} {class_name_log} Mode: Input, but nothing is connected. Using the text in the box.")
+
+        elif curr_action == "use_input":
             output_text = effective_input_text
             text_for_widget_update = output_text
             print(f"{C.LOG_PREFIX} {class_name_log} Mode: Input.")

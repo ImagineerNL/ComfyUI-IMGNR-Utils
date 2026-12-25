@@ -16,19 +16,36 @@ EulerSimple; euler; simple
 EulerBeta; euler; beta
 dpmpp_2m; dpmpp_2m; karras
 lcm; lcm; normal
+
+# creates a textbox with the name 'Prompt'
+[Prompt=Textbox]
+# Creates 2 string and 1 int inputfield and does not send them to an output
+[firstname=string;output=false]
+[lastname=string;output=false]
+# default= sets the start value of a field, or the selected item of a list
+[number=int;output=false;default=1]
+
+# creates an output 'fullname' which sends the content of the inputfields
+[concat=fullname];[firstname];" ";[lastname];"_nr";[number]
+# Conditional concat: The part inside {} is only added if [lastname] is not empty
+[concat=conditional_example];[firstname];{ "_"; [lastname] }
 # 
 # USAGE:
-# Files are stored in User>IMGNR-Utils>Txt2Combo
+# Files are stored in User>IMGNR-Utils>DIY-nodes
 # Example Table: [Name=string]; [Width=int]; [Ratio=float]
-# Default is String, Filename is Txt2Combo node name
+# Default is String, Filename is DIY Node name
 # - First column is used for the dropdown.
 # - Use ; to separate columns. Use [Section] for new sections in node
 # - All columns become outputs
 # - Supports =int, =float, =bool, =string (default)
+# - Use default= for a start value: [Steps=int;default=20], or [Style;default=Oil] for a list
+# - Use control=true to pick the next or a random item for each run: [Style;control=true]
+#   This adds fields to the node. Adding it to an existing file can shift the values in saved workflows.
 # - Comments start with #
 # 
 # NOTES:
-# Adding new files or [Sections] requires a Server Restart to update the node output slots.
+# New files written with the DIY Node Writer can be used right away.
+# Adding [Sections] or columns to an existing file requires a Server Restart to update the node output slots.
 # Editing items inside existing sections only requires a Refresh (R).
-# You can find more examples in custom_nodes\ComfyUI-IMGNR-Utils\Txt2Combo_Examples.
-# Copy them to User>IMGNR-Utils>Txt2Combo to edit and use.
+# You can find more examples in custom_nodes/ComfyUI-IMGNR-Utils/DIY-node-library.
+# Copy them to User/IMGNR-Utils/DIY-nodes to edit and use.
